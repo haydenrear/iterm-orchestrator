@@ -649,12 +649,7 @@ async fn memory_put<I: Iterm + Clone + 'static>(
             .append(true)
             .open(&path)
             .map_err(internal)?;
-        writeln!(
-            f,
-            "\n- {} — {}",
-            Utc::now().format("%Y-%m-%d %H:%M"),
-            req.content.trim()
-        )
+        writeln!(f, "\n- {} — {}", Utc::now().format("%Y-%m-%d %H:%M"), req.content.trim().trim_start_matches(['-', '*', ' ']).trim())
         .map_err(internal)?;
     }
     let _ = app.watcher.store.event("memory", None, &req.content);
