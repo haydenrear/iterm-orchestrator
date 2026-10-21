@@ -16,8 +16,9 @@ use crate::brain::{context_pack, Brain};
 use crate::config::Config;
 use crate::contact::Contact;
 use crate::hooks::{AgentEvent, HookEnvelope};
-use crate::invariants::{check_completed_pane, describe_panes};
+use crate::invariants::describe_panes;
 use crate::iterm::Iterm;
+use crate::session::ActionStatus;
 use crate::snapshot::PaneHistory;
 use crate::watcher::Watcher;
 
@@ -99,7 +100,9 @@ pub struct SendReq {
 #[derive(Deserialize)]
 pub struct NudgeReq {
     pub pane: String,
-    pub invariant: String,
+    /// Prompt name under ~/.orc/prompts/ (also accepts the old `invariant` field).
+    #[serde(alias = "invariant")]
+    pub prompt: String,
 }
 #[derive(Deserialize)]
 pub struct RemindReq {
@@ -144,6 +147,14 @@ pub fn router<I: Iterm + Clone + 'static>(app: App<I>) -> Router {
         .route("/reminders/:id", axum::routing::delete(forget::<I>))
         .route("/recover", post(recover::<I>))
         .route("/notify", post(notify::<I>))
+        .route("/screen/:pane", get(screen::<I>))
+        .route("/transcript", get(transcript::<I>))
+        .route("/sessions", get(sessions::<I>))
+        .route("/sessions/:id", get(session::<I>))
+        .route("/sessions/:id/action", post(session_action::<I>))
+        .route("/memory", get(memory_get::<I>).post(memory_put::<I>))
+        .route("/prompts/:name", get(prompt::<I>))
+        .route("/actions", get(actions::<I>))
         .with_state(app)
 }
 
@@ -220,9 +231,17 @@ async fn ask<I: Iterm + Clone + 'static>(
 ) -> Result<Json<serde_json::Value>, Err> {
     let panes = app.watcher.panes().await;
     let mut findings = describe_panes(&panes);
-    for p in panes.iter().filter(|p| p.completed_at.is_some()) {
-        for f in check_completed_pane(&app.cfg, p) {
-            findings.push(format!("{}: {}", f.pane_name, f.summary));
+    {
+        let book = app.watcher.sessions.read().await;
+        for r in book.sorted() {
+            let pending = r.pending_actions();
+            if !pending.is_empty() {
+                findings.push(format!(
+                    "{}: pending actions {}",
+                    r.name,
+                    pending.join(", ")
+                ));
+            }
         }
     }
     let ctx = context_pack(
@@ -269,12 +288,17 @@ async fn nudge<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
     Json(req): Json<NudgeReq>,
 ) -> Result<Json<serde_json::Value>, Err> {
-    let prompt = match req.invariant.as_str() {
-        "self_improvement" => app.cfg.prompts.self_improvement.clone(),
-        "tickets_opened" => app.cfg.prompts.tickets_opened.clone(),
-        "bug_attribution" => app.cfg.prompts.bug_attribution.clone(),
-        other => return Err(bad(format!("unknown invariant {other}"))),
-    };
+    let prompts = crate::config::Config::load_prompts().map_err(internal)?;
+    let prompt = prompts
+        .get(&req.prompt)
+        .ok_or_else(|| {
+            bad(format!(
+                "no prompt named {:?} in ~/.orc/prompts",
+                req.prompt
+            ))
+        })?
+        .trim()
+        .to_string();
     let panes = app.watcher.panes().await;
     let p = resolve_pane(&panes, &req.pane)
         .ok_or_else(|| bad(format!("no pane matches {:?}", req.pane)))?;
@@ -284,11 +308,24 @@ async fn nudge<I: Iterm + Clone + 'static>(
         .await
         .map_err(internal)?;
     let _ = app.watcher.store.log_invariant(
-        &req.invariant,
+        &req.prompt,
         Some(&p.id),
         if written { "nudged_manual" } else { "refused" },
         "",
     );
+    if written {
+        let mut book = app.watcher.sessions.write().await;
+        if let Some(r) = book.by_pane_mut(&p.id) {
+            r.set_action(
+                &req.prompt,
+                ActionStatus::Nudged,
+                "nudged by hand",
+                Utc::now(),
+            );
+            let id = r.id.clone();
+            let _ = book.save(&id);
+        }
+    }
     Ok(Json(
         serde_json::json!({ "pane": p.id, "written": written }),
     ))
@@ -376,6 +413,7 @@ async fn recover<I: Iterm + Clone + 'static>(
                 crate::recovery::restart_iterm(&app.watcher.iterm, &app.watcher.store, &panes)
                     .await
                     .map_err(internal)?;
+            note_restarts(&app.watcher, &panes, "iterm", &report).await;
             Ok(Json(
                 serde_json::json!({ "iterm": "restarted", "relaunch": report }),
             ))
@@ -397,6 +435,32 @@ async fn recover<I: Iterm + Clone + 'static>(
     }
 }
 
+/// Record a restart on every session that had a pane in the relaunch plan.
+pub async fn note_restarts<I: Iterm + Clone + 'static>(
+    watcher: &Watcher<I>,
+    panes: &[PaneHistory],
+    target: &str,
+    report: &[String],
+) {
+    let mut book = watcher.sessions.write().await;
+    let now = Utc::now();
+    for p in panes.iter().filter(|p| p.provider.is_agent()) {
+        let key = p
+            .agent_session_id
+            .clone()
+            .unwrap_or_else(|| crate::session::pane_key(&p.id));
+        if let Some(r) = book.map.get_mut(&key) {
+            let line = report
+                .iter()
+                .find(|l| l.contains(&p.name))
+                .cloned()
+                .unwrap_or_default();
+            r.note_restart(target, &line, now);
+            let _ = book.save(&key);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct NotifyReq {
     pub subject: String,
@@ -413,6 +477,207 @@ async fn notify<I: Iterm + Clone + 'static>(
         .await
         .map_err(internal)?;
     Ok(Json(serde_json::json!({ "channel": ch })))
+}
+
+#[derive(Deserialize)]
+pub struct Lines {
+    #[serde(default = "default_lines")]
+    pub lines: usize,
+}
+fn default_lines() -> usize {
+    60
+}
+
+async fn screen<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(pane): Path<String>,
+    Query(q): Query<Lines>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let panes = app.watcher.panes().await;
+    let p = resolve_pane(&panes, &pane).ok_or_else(|| bad(format!("no pane matches {pane:?}")))?;
+    let live = app
+        .watcher
+        .iterm
+        .contents(&p.id)
+        .await
+        .unwrap_or_else(|_| p.screen.clone());
+    Ok(Json(
+        serde_json::json!({ "pane": p.id, "name": p.name, "state": p.state.as_str(), "screen": crate::snapshot::tail_lines(&live, q.lines) }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct TranscriptQ {
+    pub session: String,
+    #[serde(default = "default_turns")]
+    pub turns: usize,
+}
+fn default_turns() -> usize {
+    20
+}
+
+async fn transcript<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<TranscriptQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let path = {
+        let book = app.watcher.sessions.read().await;
+        let by_id = book
+            .map
+            .get(&q.session)
+            .and_then(|r| r.transcript_path.clone());
+        match by_id {
+            Some(p) => Some(p),
+            None => {
+                let panes = app.watcher.panes().await;
+                resolve_pane(&panes, &q.session).and_then(|p| {
+                    p.transcript_path
+                        .clone()
+                        .or_else(|| book.by_pane(&p.id).and_then(|r| r.transcript_path.clone()))
+                })
+            }
+        }
+    };
+    let Some(path) = path else {
+        return Err(bad(format!("no transcript known for {:?}", q.session)));
+    };
+    let turns = crate::hooks::transcript_turns(&path, q.turns, 4 << 20);
+    Ok(Json(
+        serde_json::json!({ "transcript_path": path, "turns": turns.into_iter().map(|(r, t)| serde_json::json!({ "role": r, "text": t })).collect::<Vec<_>>() }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct SessionsQ {
+    #[serde(default)]
+    pub state: String,
+}
+
+async fn sessions<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<SessionsQ>,
+) -> Json<Vec<crate::session::SessionRecord>> {
+    let book = app.watcher.sessions.read().await;
+    Json(
+        book.sorted()
+            .into_iter()
+            .filter(|r| q.state.is_empty() || r.state.as_str() == q.state)
+            .cloned()
+            .collect(),
+    )
+}
+
+async fn session<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::session::SessionRecord>, Err> {
+    let book = app.watcher.sessions.read().await;
+    if let Some(r) = book.map.get(&id) {
+        return Ok(Json(r.clone()));
+    }
+    let panes = app.watcher.panes().await;
+    let r = book
+        .map
+        .values()
+        .find(|r| r.id.starts_with(&id))
+        .or_else(|| resolve_pane(&panes, &id).and_then(|p| book.by_pane(&p.id)));
+    r.cloned()
+        .map(Json)
+        .ok_or_else(|| bad(format!("no session matches {id:?}")))
+}
+
+#[derive(Deserialize)]
+pub struct ActionReq {
+    pub action: String,
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+async fn session_action<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+    Json(req): Json<ActionReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let status = ActionStatus::parse(&req.status)
+        .ok_or_else(|| bad(format!("bad status {:?}", req.status)))?;
+    let mut book = app.watcher.sessions.write().await;
+    let key = book
+        .map
+        .keys()
+        .find(|k| **k == id || k.starts_with(&id))
+        .cloned()
+        .ok_or_else(|| bad(format!("no session matches {id:?}")))?;
+    let r = book.map.get_mut(&key).unwrap();
+    r.set_action(&req.action, status, &req.detail, Utc::now());
+    let state = r.state.as_str();
+    book.save(&key).map_err(internal)?;
+    let _ = app
+        .watcher
+        .store
+        .log_invariant(&req.action, Some(&key), &req.status, &req.detail);
+    Ok(Json(
+        serde_json::json!({ "session": key, "action": req.action, "status": req.status, "state": state }),
+    ))
+}
+
+async fn memory_get<I: Iterm + Clone + 'static>(
+    State(_app): State<App<I>>,
+) -> Json<serde_json::Value> {
+    let text = std::fs::read_to_string(crate::config::Config::memory_path()).unwrap_or_default();
+    Json(serde_json::json!({ "path": crate::config::Config::memory_path(), "content": text }))
+}
+
+#[derive(Deserialize)]
+pub struct MemoryReq {
+    pub content: String,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+async fn memory_put<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<MemoryReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let path = crate::config::Config::memory_path();
+    if req.replace {
+        std::fs::write(&path, &req.content).map_err(internal)?;
+    } else {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(internal)?;
+        writeln!(
+            f,
+            "\n- {} — {}",
+            Utc::now().format("%Y-%m-%d %H:%M"),
+            req.content.trim()
+        )
+        .map_err(internal)?;
+    }
+    let _ = app.watcher.store.event("memory", None, &req.content);
+    Ok(Json(
+        serde_json::json!({ "ok": true, "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) }),
+    ))
+}
+
+async fn prompt<I: Iterm + Clone + 'static>(
+    State(_app): State<App<I>>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let prompts = crate::config::Config::load_prompts().map_err(internal)?;
+    let text = prompts
+        .get(&name)
+        .ok_or_else(|| bad(format!("no prompt {name:?}")))?;
+    Ok(Json(serde_json::json!({ "name": name, "text": text })))
+}
+
+async fn actions<I: Iterm + Clone + 'static>(
+    State(_app): State<App<I>>,
+) -> Json<Vec<crate::config::ActionSpec>> {
+    Json(crate::config::Config::load_actions())
 }
 
 pub async fn serve<I: Iterm + Clone + 'static>(app: App<I>) -> Result<()> {

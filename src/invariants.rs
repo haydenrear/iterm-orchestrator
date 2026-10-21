@@ -1,76 +1,77 @@
-//! Rules the orchestrator keeps true across sessions. Each rule reacts to signals, decides
-//! whether the invariant holds from the transcript and screen, and either nudges the pane
-//! (typing the configured prompt into an idle agent) or contacts the user.
+//! The action engine. Actions come from `~/.orc/actions/*.toml`; each names a trigger, the
+//! transcript markers that satisfy it, and how to act (notify, nudge the pane with a prompt
+//! from `~/.orc/prompts/`, or hand it to the orchestrator agent). Compaction and docker health
+//! are built in. Every outcome lands on the session record in `~/.orc/sessions/`.
 
 use chrono::{Duration, Utc};
 use std::sync::Arc;
 
-use crate::config::{Config, Intervention};
+use crate::config::{ActionSpec, Config};
 use crate::contact::Contact;
 use crate::hooks::transcript_contains;
 use crate::iterm::Iterm;
-use crate::snapshot::{PaneHistory, PaneState, Provider};
+use crate::session::{ActionStatus, SessionRecord, SessionState};
+use crate::snapshot::{tail_lines, PaneHistory, PaneState};
 use crate::watcher::{Signal, Watcher};
 
 const TRANSCRIPT_SCAN_BYTES: u64 = 8 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finding {
-    pub invariant: &'static str,
-    pub pane_id: String,
-    pub pane_name: String,
-    pub summary: String,
-    /// What to type into the pane to repair it, when nudging is allowed.
-    pub repair_prompt: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Satisfied,
+    Unsatisfied,
+    NotApplicable,
 }
 
-/// Pure decision: given a pane that just completed work, which invariants are violated?
-pub fn check_completed_pane(cfg: &Config, p: &PaneHistory) -> Vec<Finding> {
-    let inv = &cfg.invariants;
-    let mut out = Vec::new();
-    let Some(path) = p.transcript_path.as_deref() else {
-        // Without a transcript we can only reason from the screen; be conservative.
-        return out;
+/// Pure decision for one action against one session.
+pub fn judge(action: &ActionSpec, session: &SessionRecord, pane: &PaneHistory) -> Verdict {
+    if let Some(prev) = session.actions.get(&action.name) {
+        if action.once_per_session && prev.status.is_acted() {
+            return Verdict::NotApplicable;
+        }
+    }
+    let cwd = session.cwd.as_deref().or(pane.cwd.as_deref());
+    if !action.only_in_repo_with.is_empty() {
+        let Some(cwd) = cwd else {
+            return Verdict::NotApplicable;
+        };
+        if !action
+            .only_in_repo_with
+            .iter()
+            .all(|m| std::path::Path::new(cwd).join(m).exists())
+        {
+            return Verdict::NotApplicable;
+        }
+    }
+    let Some(path) = session
+        .transcript_path
+        .as_deref()
+        .or(pane.transcript_path.as_deref())
+    else {
+        // No transcript: nothing to judge from. Be conservative.
+        return Verdict::NotApplicable;
     };
-    let has = |markers: &[String]| transcript_contains(path, markers, TRANSCRIPT_SCAN_BYTES);
-    let in_tla_repo = p
-        .cwd
-        .as_ref()
-        .map(|c| {
-            inv.tla_repo_markers
-                .iter()
-                .any(|m| std::path::Path::new(c).join(m).exists())
-        })
-        .unwrap_or(false);
+    if action.satisfied_by.is_empty()
+        || transcript_contains(path, &action.satisfied_by, TRANSCRIPT_SCAN_BYTES)
+    {
+        Verdict::Satisfied
+    } else {
+        Verdict::Unsatisfied
+    }
+}
 
-    if inv.self_improvement && !has(&inv.self_improvement_markers) {
-        out.push(Finding {
-            invariant: "self_improvement",
-            pane_id: p.id.clone(),
-            pane_name: p.name.clone(),
-            summary: "work completed but no self-improvement review in the transcript".into(),
-            repair_prompt: Some(cfg.prompts.self_improvement.clone()),
-        });
+pub fn trigger_of(sig: &Signal) -> Option<(&'static str, String)> {
+    match sig {
+        Signal::WorkCompleted { pane_id } => Some(("work_completed", pane_id.clone())),
+        Signal::TurnComplete { pane_id } => Some(("stop", pane_id.clone())),
+        Signal::StateChanged {
+            pane_id,
+            to: PaneState::IdleAgent,
+            ..
+        } => Some(("pane_idle", pane_id.clone())),
+        Signal::PaneClosed(id) => Some(("pane_closed", id.clone())),
+        _ => None,
     }
-    if inv.tickets_opened && !has(&inv.tickets_opened_markers) {
-        out.push(Finding {
-            invariant: "tickets_opened",
-            pane_id: p.id.clone(),
-            pane_name: p.name.clone(),
-            summary: "work completed but no ticket was opened".into(),
-            repair_prompt: Some(cfg.prompts.tickets_opened.clone()),
-        });
-    }
-    if inv.bug_attribution && in_tla_repo && !has(&inv.bug_attribution_markers) {
-        out.push(Finding {
-            invariant: "bug_attribution",
-            pane_id: p.id.clone(),
-            pane_name: p.name.clone(),
-            summary: "tla-spec-dev repo closed a ticket without bug attribution rows".into(),
-            repair_prompt: Some(cfg.prompts.bug_attribution.clone()),
-        });
-    }
-    out
 }
 
 /// Panes that finished and have sat idle long enough to be compacted.
@@ -119,105 +120,146 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
     }
 
     async fn handle(&mut self, sig: Signal) {
-        match sig {
-            Signal::WorkCompleted { pane_id } => {
-                // Give the agent a moment to finish its own close-out before judging.
-                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                let pane = self.watcher.registry.read().await.get(&pane_id).cloned();
-                if let Some(p) = pane {
-                    for f in check_completed_pane(&self.cfg, &p) {
-                        self.act(f).await;
-                    }
+        if let Signal::DockerHealth {
+            ok,
+            consecutive_failures,
+        } = sig
+        {
+            self.docker(ok, consecutive_failures).await;
+            return;
+        }
+        if let Signal::StateChanged { pane_id, to, .. } = &sig {
+            self.attention(pane_id, *to).await;
+        }
+        let Some((trigger, pane_id)) = trigger_of(&sig) else {
+            return;
+        };
+        let actions: Vec<ActionSpec> = Config::load_actions()
+            .into_iter()
+            .filter(|a| a.on == trigger)
+            .collect();
+        if actions.is_empty() {
+            return;
+        }
+        let max_delay = actions.iter().map(|a| a.delay_secs).max().unwrap_or(0);
+        if max_delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(max_delay)).await;
+        }
+        let pane = self.watcher.registry.read().await.get(&pane_id).cloned();
+        let Some(pane) = pane else { return };
+        let session = self
+            .watcher
+            .sessions
+            .read()
+            .await
+            .by_pane(&pane_id)
+            .cloned();
+        let Some(session) = session else { return };
+        for a in actions {
+            match judge(&a, &session, &pane) {
+                Verdict::NotApplicable => {}
+                Verdict::Satisfied => {
+                    self.record(
+                        &session.id,
+                        &a.name,
+                        ActionStatus::Satisfied,
+                        "markers present",
+                    )
+                    .await
                 }
+                Verdict::Unsatisfied => self.act(&a, &session, &pane).await,
             }
-            Signal::StateChanged { pane_id, to, .. } => {
-                let pane = self.watcher.registry.read().await.get(&pane_id).cloned();
-                let Some(p) = pane else { return };
-                match to {
-                    PaneState::WaitingForUser => {
-                        let _ = self
-                            .contact
-                            .notify(
-                                &format!("waiting:{pane_id}"),
-                                &format!("{} needs you", p.name),
-                                &crate::snapshot::tail_lines(&p.screen, 6),
-                            )
-                            .await;
-                    }
-                    PaneState::Stalled => {
-                        let _ = self
-                            .contact
-                            .notify(&format!("stalled:{pane_id}"), &format!("{} looks stuck", p.name), "No screen change while processing. Consider checking it or restarting the session.")
-                            .await;
-                    }
-                    PaneState::LowEntropyLoop => {
-                        let _ = self
-                            .contact
-                            .notify(
-                                &format!("loop:{pane_id}"),
-                                &format!("{} may be looping", p.name),
-                                &crate::snapshot::tail_lines(&p.screen, 6),
-                            )
-                            .await;
-                    }
-                    _ => {}
-                }
-            }
-            Signal::DockerHealth {
-                ok,
-                consecutive_failures,
-            } => self.docker(ok, consecutive_failures).await,
-            _ => {}
         }
     }
 
-    async fn act(&self, f: Finding) {
-        let store = &self.watcher.store;
-        let since = Utc::now() - Duration::hours(6);
-        if store
-            .invariant_seen(f.invariant, &f.pane_id, "acted", since)
-            .unwrap_or(false)
-        {
-            return;
+    async fn record(&self, session_id: &str, action: &str, status: ActionStatus, detail: &str) {
+        let mut s = self.watcher.sessions.write().await;
+        if let Some(r) = s.map.get_mut(session_id) {
+            r.set_action(action, status, detail, Utc::now());
+            let _ = s.save(session_id);
         }
-        let mut outcome = "notified";
-        let mut detail = f.summary.clone();
-        if self.cfg.policy.intervention == Intervention::Nudge {
-            if let Some(prompt) = &f.repair_prompt {
-                match self.watcher.safe_write(&f.pane_id, prompt).await {
-                    Ok(true) => {
-                        outcome = "nudged";
-                        detail = format!("typed repair prompt into {}", f.pane_name);
-                    }
-                    Ok(false) => detail.push_str(" (pane busy; not nudged)"),
-                    Err(e) => detail.push_str(&format!(" (nudge failed: {e:#})")),
+        let _ = self.watcher.store.log_invariant(
+            action,
+            Some(session_id),
+            &format!("{status:?}").to_lowercase(),
+            detail,
+        );
+    }
+
+    async fn act(&self, a: &ActionSpec, session: &SessionRecord, pane: &PaneHistory) {
+        let prompt = self
+            .cfg
+            .prompts
+            .get(&a.prompt)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let summary = format!(
+            "{}: action `{}` unsatisfied after {}",
+            pane.name, a.name, a.on
+        );
+        let (status, detail) = match a.mode.as_str() {
+            "nudge" if !prompt.is_empty() => {
+                match self.watcher.safe_write(&pane.id, prompt.trim()).await {
+                    Ok(true) => (
+                        ActionStatus::Nudged,
+                        format!("typed prompt `{}` into the pane", a.prompt),
+                    ),
+                    Ok(false) => (
+                        ActionStatus::Notified,
+                        "pane busy or user active; notified instead".into(),
+                    ),
+                    Err(e) => (
+                        ActionStatus::Notified,
+                        format!("nudge failed: {e:#}; notified instead"),
+                    ),
                 }
             }
-        }
-        let _ = store.log_invariant(f.invariant, Some(&f.pane_id), "acted", &detail);
-        let _ = store.event(
-            &format!("invariant:{}", f.invariant),
-            Some(&f.pane_id),
-            &detail,
-        );
+            "agent" => {
+                let task = format!(
+                    "Action `{}` fired for session `{}` (pane {}, {}). The transcript did not show it satisfied. \
+Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or notify the user. Record the outcome with set_session_action.",
+                    a.name, session.id, &pane.id[..8.min(pane.id.len())], pane.name, a.prompt
+                );
+                crate::agent::spawn_once(self.cfg.clone(), task);
+                (
+                    ActionStatus::Agent,
+                    "handed to the orchestrator agent".into(),
+                )
+            }
+            _ => (ActionStatus::Notified, "user notified".into()),
+        };
+        self.record(&session.id, &a.name, status, &detail).await;
+        let _ = self
+            .watcher
+            .store
+            .event(&format!("action:{}", a.name), Some(&pane.id), &detail);
         let body = format!(
-            "{}\n{}\n\nRun: orc nudge {} {}",
-            f.summary,
-            if outcome == "nudged" {
-                "I typed the repair prompt into the pane."
-            } else {
-                "Nothing was typed; the pane is yours."
-            },
-            &f.pane_id[..8.min(f.pane_id.len())],
-            f.invariant
+            "{summary}\n{detail}\n\nRun: orc nudge {} {}",
+            &pane.id[..8.min(pane.id.len())],
+            a.prompt
         );
         let _ = self
             .contact
             .notify(
-                &format!("{}:{}", f.invariant, f.pane_id),
-                &format!("{}: {}", f.invariant, f.pane_name),
+                &format!("{}:{}", a.name, session.id),
+                &format!("{}: {}", a.name, pane.name),
                 &body,
             )
+            .await;
+    }
+
+    async fn attention(&self, pane_id: &str, to: PaneState) {
+        let pane = self.watcher.registry.read().await.get(pane_id).cloned();
+        let Some(p) = pane else { return };
+        let (key, subject, body) = match to {
+            PaneState::WaitingForUser => ("waiting", format!("{} needs you", p.name), tail_lines(&p.screen, 6)),
+            PaneState::Stalled => ("stalled", format!("{} looks stuck", p.name), "No screen change while processing. Consider checking it or restarting the session.".into()),
+            PaneState::LowEntropyLoop => ("loop", format!("{} may be looping", p.name), tail_lines(&p.screen, 6)),
+            _ => return,
+        };
+        let _ = self
+            .contact
+            .notify(&format!("{key}:{pane_id}"), &subject, &body)
             .await;
     }
 
@@ -250,6 +292,12 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
                 let _ = self.watcher.store.event("compacted", Some(&p.id), &p.name);
                 if let Err(e) = self.watcher.iterm.close_session(&p.id).await {
                     tracing::warn!("close {} failed: {e:#}", p.id);
+                }
+                let mut s = self.watcher.sessions.write().await;
+                if let Some(r) = s.by_pane_mut(&p.id) {
+                    r.transition(SessionState::Closed, "compacted", Utc::now());
+                    let id = r.id.clone();
+                    let _ = s.save(&id);
                 }
                 let _ = self
                     .contact
@@ -290,11 +338,7 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
         if self.docker_restarts >= cfg.restarts_before_reboot {
             let _ = self
                 .contact
-                .notify(
-                    "docker:reboot",
-                    "Docker is frozen and restarts failed",
-                    "Docker Desktop did not recover after restarting it. Recommend: orc recover mac --yes (saves a relaunch plan and restarts the Mac).",
-                )
+                .notify("docker:reboot", "Docker is frozen and restarts failed", "Docker Desktop did not recover after restarting it. Recommend: orc recover mac --yes (saves a relaunch plan and restarts the Mac).")
                 .await;
             return;
         }
@@ -309,6 +353,7 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
             .await;
         match crate::recovery::restart_docker(cfg.timeout_secs).await {
             Ok(()) => {
+                crate::recovery::log_restart("docker", "frozen; restarted by orc", &[]);
                 let _ = self.watcher.store.event("docker_restarted", None, "ok");
                 let _ = self
                     .contact
@@ -329,7 +374,7 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
     }
 }
 
-/// Human-readable open findings for the brain's context pack and `orc status`.
+/// Human-readable open findings for context packs and `orc status`.
 pub fn describe_panes(panes: &[PaneHistory]) -> Vec<String> {
     panes
         .iter()
@@ -343,7 +388,6 @@ pub fn describe_panes(panes: &[PaneHistory]) -> Vec<String> {
             PaneState::IdleAgent if p.completed_at.is_some() => {
                 Some(format!("{} finished its work and is idle", p.name))
             }
-            _ if p.provider == Provider::Unknown => None,
             _ => None,
         })
         .collect()
@@ -352,10 +396,12 @@ pub fn describe_panes(panes: &[PaneHistory]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::builtin_actions;
     use crate::iterm::Session;
+    use crate::snapshot::Provider;
     use std::io::Write;
 
-    fn pane(transcript: Option<String>, cwd: Option<String>) -> PaneHistory {
+    fn pane(cwd: Option<String>) -> PaneHistory {
         let s = Session {
             id: "P1".into(),
             window: 1,
@@ -367,10 +413,15 @@ mod tests {
         };
         let mut p = PaneHistory::new(&s, Utc::now());
         p.provider = Provider::Claude;
-        p.transcript_path = transcript;
         p.cwd = cwd;
         p.completed_at = Some(Utc::now());
         p
+    }
+
+    fn session(transcript: Option<String>) -> SessionRecord {
+        let mut r = SessionRecord::new("s1", "claude", Some("P1"), "t (claude)", Utc::now());
+        r.transcript_path = transcript;
+        r
     }
 
     fn transcript(lines: &[&str]) -> (tempfile::TempDir, String) {
@@ -388,52 +439,105 @@ mod tests {
         (dir, s)
     }
 
-    #[test]
-    fn flags_missing_review_and_tickets() {
-        let cfg = Config::default();
-        let (_d, t) = transcript(&["merged PR, Closes #3"]);
-        let f = check_completed_pane(&cfg, &pane(Some(t), None));
-        let names: Vec<_> = f.iter().map(|x| x.invariant).collect();
-        assert_eq!(names, vec!["self_improvement", "tickets_opened"]);
+    fn by_name(name: &str) -> ActionSpec {
+        builtin_actions()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
     }
 
     #[test]
-    fn satisfied_when_markers_present() {
-        let cfg = Config::default();
-        let (_d, t) = transcript(&[
+    fn judges_markers() {
+        let (_d, t) = transcript(&["merged PR, Closes #3"]);
+        assert_eq!(
+            judge(
+                &by_name("self_improvement"),
+                &session(Some(t.clone())),
+                &pane(None)
+            ),
+            Verdict::Unsatisfied
+        );
+        let (_d2, t2) = transcript(&[
             "wrote specs/results/deferred/T-1.yaml",
             "gh issue create done",
         ]);
-        assert!(check_completed_pane(&cfg, &pane(Some(t), None)).is_empty());
-    }
-
-    #[test]
-    fn bug_attribution_only_in_tla_repo() {
-        let cfg = Config::default();
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(repo.path().join("specs")).unwrap();
-        let (_d, t) = transcript(&["specs/results/deferred/x.yaml written; gh issue create"]);
-        let f = check_completed_pane(
-            &cfg,
-            &pane(Some(t.clone()), Some(repo.path().to_string_lossy().into())),
+        assert_eq!(
+            judge(
+                &by_name("self_improvement"),
+                &session(Some(t2.clone())),
+                &pane(None)
+            ),
+            Verdict::Satisfied
         );
         assert_eq!(
-            f.iter().map(|x| x.invariant).collect::<Vec<_>>(),
-            vec!["bug_attribution"]
+            judge(&by_name("tickets_opened"), &session(Some(t2)), &pane(None)),
+            Verdict::Satisfied
         );
-        assert!(check_completed_pane(&cfg, &pane(Some(t), Some("/nonexistent".into()))).is_empty());
+        assert_eq!(
+            judge(&by_name("tickets_opened"), &session(None), &pane(None)),
+            Verdict::NotApplicable
+        );
     }
 
     #[test]
-    fn no_transcript_means_no_judgement() {
-        assert!(check_completed_pane(&Config::default(), &pane(None, None)).is_empty());
+    fn repo_scoped_and_once_per_session() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("specs")).unwrap();
+        let (_d, t) = transcript(&["done"]);
+        let a = by_name("bug_attribution");
+        assert_eq!(
+            judge(
+                &a,
+                &session(Some(t.clone())),
+                &pane(Some(repo.path().to_string_lossy().into()))
+            ),
+            Verdict::Unsatisfied
+        );
+        assert_eq!(
+            judge(
+                &a,
+                &session(Some(t.clone())),
+                &pane(Some("/nonexistent".into()))
+            ),
+            Verdict::NotApplicable
+        );
+        let mut s = session(Some(t));
+        s.set_action("bug_attribution", ActionStatus::Nudged, "x", Utc::now());
+        assert_eq!(
+            judge(&a, &s, &pane(Some(repo.path().to_string_lossy().into()))),
+            Verdict::NotApplicable
+        );
+    }
+
+    #[test]
+    fn triggers_map_signals() {
+        assert_eq!(
+            trigger_of(&Signal::WorkCompleted {
+                pane_id: "A".into()
+            })
+            .unwrap()
+            .0,
+            "work_completed"
+        );
+        assert_eq!(
+            trigger_of(&Signal::TurnComplete {
+                pane_id: "A".into()
+            })
+            .unwrap()
+            .0,
+            "stop"
+        );
+        assert!(trigger_of(&Signal::UserPrompt {
+            pane_id: "A".into()
+        })
+        .is_none());
     }
 
     #[test]
     fn compaction_requires_idle_long_enough() {
         let mut cfg = Config::default();
         cfg.policy.compact_after_secs = 10;
-        let mut p = pane(None, None);
+        let mut p = pane(None);
         p.state = PaneState::IdleAgent;
         p.idle_since = Some(Utc::now() - Duration::seconds(5));
         assert!(compaction_candidates(&cfg, std::slice::from_ref(&p)).is_empty());

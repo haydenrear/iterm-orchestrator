@@ -108,6 +108,62 @@ pub fn last_assistant_message(path: &str, max_bytes: u64) -> Option<String> {
     last
 }
 
+/// The last `turns` user/assistant text turns of a Claude Code JSONL transcript.
+pub fn transcript_turns(path: &str, turns: usize, max_bytes: u64) -> Vec<(String, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let Ok(meta) = f.metadata() else {
+        return vec![];
+    };
+    let start = meta.len().saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return vec![];
+    }
+    let mut buf = String::new();
+    if f.read_to_string(&mut buf).is_err() {
+        return vec![];
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in buf.lines().skip(if start > 0 { 1 } else { 0 }) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let role = match v.get("type").and_then(|t| t.as_str()) {
+            Some("assistant") => "assistant",
+            Some("user") => "user",
+            _ => continue,
+        };
+        let Some(content) = v.pointer("/message/content") else {
+            continue;
+        };
+        let text: Vec<String> = match content {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|i| match i.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => i.get("text").and_then(|t| t.as_str()).map(String::from),
+                    Some("tool_use") => Some(format!(
+                        "[tool_use {}]",
+                        i.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+                    )),
+                    Some("tool_result") => Some("[tool_result]".into()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        if text.is_empty() {
+            continue;
+        }
+        out.push((role.into(), text.join("\n")));
+    }
+    let keep = out.len().saturating_sub(turns);
+    out.drain(..keep);
+    out
+}
+
 /// Whether any marker string appears in the transcript tail (cheap substring scan).
 pub fn transcript_contains(path: &str, markers: &[String], max_bytes: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};

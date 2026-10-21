@@ -1,3 +1,4 @@
+mod agent;
 mod brain;
 mod client;
 mod config;
@@ -6,9 +7,11 @@ mod hooks;
 mod install;
 mod invariants;
 mod iterm;
+mod mcp;
 mod recovery;
 mod reminders;
 mod server;
+mod session;
 mod snapshot;
 mod state;
 mod watcher;
@@ -28,7 +31,7 @@ use crate::watcher::Watcher;
 #[command(
     name = "orc",
     version,
-    about = "Orchestrator over every iTerm2 agent terminal"
+    about = "Orchestrator over every iTerm2 agent terminal (home: ~/.orc)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,15 +42,44 @@ struct Cli {
 enum Cmd {
     /// Run the orchestrator daemon (what launchd starts at login).
     Daemon,
+    /// Start the daemon if it is not running (used by the Claude Code SessionStart hook).
+    Ensure,
+    /// Materialise ~/.orc (config, prompts, actions, CLAUDE.md) without starting anything.
+    Init,
+    /// Relay an agent hook payload from stdin to the daemon. Never fails the agent.
+    Hook { provider: String },
+    /// Serve the orc MCP tools over stdio (used by the orchestrator agent).
+    Mcp,
+    /// Run the orchestrator agent: a Claude Code / Codex session over ~/.orc with the orc tools.
+    Agent {
+        /// Headless one-shot run instead of an interactive session.
+        #[arg(long)]
+        once: bool,
+        /// The task for a one-shot run (default: the scheduled_review prompt).
+        #[arg(long)]
+        task: Option<String>,
+        /// Start a new agent session instead of resuming the persistent one.
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Show every pane, its state, open findings and pending reminders.
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Ask the orchestrator a question about the terminals.
+    /// Session records from ~/.orc/sessions.
+    Sessions {
+        /// Filter by state: discovered|active|stopped|completed|reviewing|reviewed|closed
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One session record in full.
+    Session { id: String },
+    /// Ask a quick question about the terminals (snapshot only, no tools). Use `agent --once --task` for tool use.
     Ask {
         question: Vec<String>,
-        /// Screen lines per pane to include in the context.
         #[arg(long)]
         lines: Option<usize>,
     },
@@ -55,21 +87,18 @@ enum Cmd {
     Send {
         pane: String,
         text: Vec<String>,
-        /// Type even if the agent is busy or the user was just active.
         #[arg(long)]
         force: bool,
     },
-    /// Type an invariant's repair prompt into a pane (self_improvement | tickets_opened | bug_attribution).
-    Nudge { pane: String, invariant: String },
+    /// Type a named prompt from ~/.orc/prompts/ into an idle pane.
+    Nudge { pane: String, prompt: String },
     /// Close a pane (records its last message first).
     Close { pane: String },
     /// Leave a reminder with the orchestrator.
     Remind {
         text: Vec<String>,
-        /// Fire after a duration, e.g. 30m, 2h.
         #[arg(long = "in")]
         in_: Option<String>,
-        /// Fire when a condition holds: pane-idle:<pane>, session-complete:<pane>, pane-closed:<pane>, all-idle, docker-up.
         #[arg(long)]
         when: Option<String>,
     },
@@ -90,12 +119,10 @@ enum Cmd {
     },
     /// Send a test message through the contact channels.
     Notify { subject: String, body: Vec<String> },
-    /// Write the hook relay script and launchd plist; optionally wire Claude Code hooks and load the agent.
+    /// Write the launchd plist (and hook relay); optionally wire Claude Code hooks and load the agent.
     Install {
-        /// Merge the hook into ~/.claude/settings.json (backs it up first).
         #[arg(long)]
         apply_hooks: bool,
-        /// Register and start the launchd agent now.
         #[arg(long)]
         load: bool,
     },
@@ -106,9 +133,25 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Hook { provider } => return hook_relay(&provider).await,
+        Cmd::Init => {
+            let _ = Config::load_or_init()?;
+            println!("initialised {}", config::home_dir().display());
+            return Ok(());
+        }
+        _ => {}
+    }
     let cfg = Config::load_or_init()?;
     match cli.cmd {
         Cmd::Daemon => daemon(cfg).await,
+        Cmd::Ensure => ensure(&cfg).await,
+        Cmd::Mcp => mcp::serve(&cfg).await,
+        Cmd::Agent { once, task, fresh } => {
+            let out = agent::run(&cfg, task, once, fresh).await?;
+            println!("{out}");
+            Ok(())
+        }
         Cmd::Config => {
             println!("# {}", Config::path().display());
             print!("{}", toml::to_string_pretty(&cfg)?);
@@ -117,6 +160,81 @@ async fn main() -> Result<()> {
         Cmd::Install { apply_hooks, load } => install::install(&cfg, apply_hooks, load),
         other => client_cmd(cfg, other).await,
     }
+}
+
+/// `orc hook <provider>`: stdin payload -> daemon. Exit 0 whatever happens; agents must not block.
+async fn hook_relay(provider: &str) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut payload = String::new();
+    let _ = tokio::io::stdin().read_to_string(&mut payload).await;
+    if payload.trim().is_empty() {
+        return Ok(());
+    }
+    let Ok(cfg) = Config::load_or_init() else {
+        return Ok(());
+    };
+    let pane = std::env::var("ITERM_SESSION_ID").unwrap_or_default();
+    let body = serde_json::json!({ "provider": provider, "pane": pane, "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::String(payload)) });
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()?;
+    let _ = http
+        .post(format!("{}/hook/{provider}", cfg.base_url()))
+        .header("x-orc-token", &cfg.server.token)
+        .json(&body)
+        .send()
+        .await;
+    Ok(())
+}
+
+async fn ensure(cfg: &Config) -> Result<()> {
+    let c = client::Client::new(cfg);
+    if c.get::<serde_json::Value>("/status").await.is_ok() {
+        println!("orc daemon running on {}", cfg.base_url());
+        return Ok(());
+    }
+    let plist = dirs::home_dir()
+        .unwrap()
+        .join("Library/LaunchAgents")
+        .join(format!("{}.plist", install::LAUNCHD_LABEL));
+    if plist.exists() {
+        let uid = unsafe { install::getuid() };
+        let st = std::process::Command::new("launchctl")
+            .args([
+                "kickstart",
+                "-k",
+                &format!("gui/{uid}/{}", install::LAUNCHD_LABEL),
+            ])
+            .status();
+        if matches!(st, Ok(s) if s.success()) {
+            println!("kickstarted launchd agent {}", install::LAUNCHD_LABEL);
+            return Ok(());
+        }
+    }
+    let exe = std::env::current_exe()?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Config::log_dir().join("orc.log"))?;
+    let err = log.try_clone()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(err)
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().context("spawn orc daemon")?;
+    println!(
+        "started orc daemon (pid {}) detached; logs in {}",
+        child.id(),
+        Config::log_dir().display()
+    );
+    Ok(())
 }
 
 async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
@@ -131,10 +249,11 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             let panes = st["panes"].as_array().cloned().unwrap_or_default();
             println!("{} pane(s)", panes.len());
             for (i, p) in panes.iter().enumerate() {
+                let id = p["id"].as_str().unwrap_or("");
                 println!(
                     "{:>2}. {:<8} {:<7} {:<17} {}  [{}]",
                     i + 1,
-                    &p["id"].as_str().unwrap_or("")[..8.min(p["id"].as_str().unwrap_or("").len())],
+                    &id[..8.min(id.len())],
                     p["provider"].as_str().unwrap_or(""),
                     p["state"].as_str().unwrap_or(""),
                     p["name"].as_str().unwrap_or(""),
@@ -163,12 +282,48 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Sessions { state, json } => {
+            let rows: Vec<serde_json::Value> = c
+                .get(&format!("/sessions?state={}", state.unwrap_or_default()))
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!("{} session(s)", rows.len());
+            for r in rows {
+                let pending: Vec<String> = r["actions"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(_, v)| v["status"] == "pending")
+                            .map(|(k, _)| k.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{:<36} {:<7} {:<10} stops={:<3} prompts={:<3} {}  pending=[{}]",
+                    r["id"].as_str().unwrap_or(""),
+                    r["provider"].as_str().unwrap_or(""),
+                    r["state"].as_str().unwrap_or(""),
+                    r["stops"].as_array().map(|a| a.len()).unwrap_or(0),
+                    r["user_prompts"],
+                    r["name"].as_str().unwrap_or(""),
+                    pending.join(",")
+                );
+            }
+            Ok(())
+        }
+        Cmd::Session { id } => {
+            let r: serde_json::Value = c.get(&format!("/sessions/{id}")).await?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
         Cmd::Ask { question, lines } => {
-            let q = question.join(" ");
             let r: serde_json::Value = c
                 .post(
                     "/ask",
-                    &serde_json::json!({ "question": q, "lines": lines }),
+                    &serde_json::json!({ "question": question.join(" "), "lines": lines }),
                 )
                 .await?;
             println!("{}", r["answer"].as_str().unwrap_or(""));
@@ -191,11 +346,11 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Nudge { pane, invariant } => {
+        Cmd::Nudge { pane, prompt } => {
             let r: serde_json::Value = c
                 .post(
                     "/nudge",
-                    &serde_json::json!({ "pane": pane, "invariant": invariant }),
+                    &serde_json::json!({ "pane": pane, "prompt": prompt }),
                 )
                 .await?;
             println!(
@@ -269,13 +424,18 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
         Cmd::Events { limit } => {
             let r: Vec<serde_json::Value> = c.get(&format!("/events?limit={limit}")).await?;
             for e in r {
+                let pid = e["pane_id"].as_str().unwrap_or("-");
                 println!(
-                    "{}  {:<22} {:<8} {}",
+                    "{}  {:<24} {:<8} {}",
                     e["at"].as_str().unwrap_or(""),
                     e["kind"].as_str().unwrap_or(""),
-                    &e["pane_id"].as_str().unwrap_or("-")
-                        [..8.min(e["pane_id"].as_str().unwrap_or("-").len())],
-                    e["detail"].as_str().unwrap_or("")
+                    &pid[..8.min(pid.len())],
+                    e["detail"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
                 );
             }
             Ok(())
@@ -290,7 +450,14 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             println!("delivered via {}", r["channel"].as_str().unwrap_or("?"));
             Ok(())
         }
-        Cmd::Daemon | Cmd::Config | Cmd::Install { .. } => unreachable!(),
+        Cmd::Daemon
+        | Cmd::Config
+        | Cmd::Install { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Init
+        | Cmd::Mcp
+        | Cmd::Agent { .. }
+        | Cmd::Ensure => unreachable!(),
     }
 }
 
@@ -304,9 +471,12 @@ async fn daemon(cfg: Config) -> Result<()> {
     let cfg = Arc::new(cfg);
     let store = Store::open(&Config::db_path())?;
     let iterm = AppleScriptIterm;
-    let watcher = Watcher::new(cfg.clone(), iterm.clone(), store.clone());
+    let watcher = Watcher::new(cfg.clone(), iterm.clone(), store.clone())?;
     let contact = Contact::new(cfg.contact.clone(), store.clone());
-    let brain = Brain::new(cfg.brain.clone(), cfg.prompts.system.clone());
+    let brain = Brain::new(
+        cfg.brain.clone(),
+        cfg.prompts.get("orchestrator").unwrap_or("").to_string(),
+    );
     store.event("daemon_start", None, env!("CARGO_PKG_VERSION"))?;
 
     // After a machine restart we asked for, bring every agent session back.
@@ -322,6 +492,23 @@ async fn daemon(cfg: Config) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             }
             let report = recovery::replay_relaunch_plan(&iterm, &plan).await;
+            recovery::log_restart("mac", "relaunch after reboot", &report);
+            {
+                let mut book = watcher.sessions.write().await;
+                let now = chrono::Utc::now();
+                for e in &plan {
+                    if let Some(id) = &e.agent_session_id {
+                        if let Some(r) = book.map.get_mut(id) {
+                            r.note_restart(
+                                "mac",
+                                &format!("relaunched in {}", e.cwd.as_deref().unwrap_or("~")),
+                                now,
+                            );
+                            let _ = book.save(id);
+                        }
+                    }
+                }
+            }
             for line in &report {
                 tracing::info!("{line}");
             }
@@ -346,14 +533,7 @@ async fn daemon(cfg: Config) -> Result<()> {
     }
     tasks.spawn(engine.run());
     tasks.spawn(reminders::run(watcher.clone(), contact.clone()));
-    if cfg.brain.recommend_every_mins > 0 {
-        tasks.spawn(recommend_loop(
-            cfg.clone(),
-            watcher.clone(),
-            app.brain.clone(),
-            contact.clone(),
-        ));
-    }
+    tasks.spawn(agent::schedule_loop(cfg.clone()));
     tasks.spawn(async move {
         if let Err(e) = server::serve(app).await {
             tracing::error!("server: {e:#}");
@@ -365,38 +545,4 @@ async fn daemon(cfg: Config) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Unsolicited recommendations: every N minutes, ask the brain what the user should do next
-/// and send it only when it has something concrete to say.
-async fn recommend_loop(
-    cfg: Arc<Config>,
-    watcher: Watcher<AppleScriptIterm>,
-    brain: Brain,
-    contact: Contact,
-) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(
-        cfg.brain.recommend_every_mins * 60,
-    ));
-    tick.tick().await;
-    loop {
-        tick.tick().await;
-        let panes = watcher.panes().await;
-        if panes.iter().all(|p| !p.provider.is_agent()) {
-            continue;
-        }
-        let findings = invariants::describe_panes(&panes);
-        let ctx = brain::context_pack(&panes, 40, &findings);
-        let prompt = format!("{ctx}\n# Task\nIf, and only if, there is something the user should do now (a stuck pane, a question waiting, a finished session without follow-up), say it in at most three short lines. Otherwise reply exactly: NOTHING\n");
-        match brain.think(&prompt).await {
-            Ok(a) if a.trim() != "NOTHING" && !a.trim().is_empty() => {
-                let _ = watcher.store.event("recommendation", None, &a);
-                let _ = contact
-                    .notify("recommendation", "Orchestrator recommendation", &a)
-                    .await;
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("recommend: {e:#}"),
-        }
-    }
 }

@@ -10,6 +10,19 @@ use crate::iterm::{shell_quote, Iterm};
 use crate::snapshot::{PaneHistory, Provider};
 use crate::state::{RelaunchEntry, Store};
 
+/// Append a line to `~/.orc/restarts.jsonl`.
+pub fn log_restart(target: &str, reason: &str, report: &[String]) {
+    let line = serde_json::json!({ "at": chrono::Utc::now().to_rfc3339(), "target": target, "reason": reason, "report": report });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::config::Config::restarts_path())
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 pub async fn docker_ok(timeout_secs: u64) -> bool {
     let fut = Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
@@ -126,7 +139,9 @@ pub async fn restart_iterm<I: Iterm>(
     run("open", &["-a", "iTerm"]).await?;
     tokio::time::sleep(Duration::from_secs(6)).await;
     let plan = store.take_relaunch_plan()?.unwrap_or_default();
-    Ok(replay_relaunch_plan(iterm, &plan).await)
+    let report = replay_relaunch_plan(iterm, &plan).await;
+    log_restart("iterm", "requested", &report);
+    Ok(report)
 }
 
 /// Save the plan and restart macOS. The daemon (RunAtLoad) replays the plan on next login.

@@ -1,4 +1,18 @@
-//! Configuration: `~/.iterm-orchestrator/config.toml`, created with defaults on first run.
+//! Configuration and the `~/.orc` home layout.
+//!
+//! ```text
+//! ~/.orc/
+//!   config.toml        daemon, watcher, policy, agent, contact, docker settings
+//!   CLAUDE.md          the orchestrator agent's standing instructions (also AGENTS.md for codex)
+//!   prompts/<name>.md  what gets typed into a pane, or handed to the agent, for each action
+//!   actions/<name>.toml  the state-machine actions: when they fire, what satisfies them, how they act
+//!   sessions/<id>.json one record per agent session (state machine, stops, actions, restarts)
+//!   memory.md          free-form memory the orchestrator agent reads and writes
+//!   restarts.jsonl     every docker / iTerm2 / mac restart the orchestrator performed
+//!   orc.sqlite         the event ledger
+//!   agent/             persisted orchestrator agent session ids, mcp.json
+//!   logs/
+//! ```
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,7 +24,7 @@ pub fn home_dir() -> PathBuf {
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".iterm-orchestrator")
+        .join(".orc")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,52 +33,40 @@ pub struct Config {
     pub server: ServerConfig,
     pub watcher: WatcherConfig,
     pub policy: PolicyConfig,
+    pub agent: AgentConfig,
     pub brain: BrainConfig,
     pub contact: ContactConfig,
     pub invariants: InvariantsConfig,
     pub docker: DockerConfig,
+    #[serde(skip)]
     pub prompts: Prompts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Loopback port the daemon listens on. Hooks and the `orc` CLI talk to it.
     pub port: u16,
-    /// Shared secret hooks must present. Generated on first run.
     pub token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WatcherConfig {
-    /// Seconds between iTerm2 screen polls.
     pub poll_secs: u64,
-    /// Lines of each pane kept in memory for context packs.
     pub tail_lines: usize,
-    /// A pane that reports `is processing` with no screen change for this long is "stalled".
     pub stall_secs: u64,
-    /// Shannon entropy (bits/char) of new output below which output counts as low-entropy
-    /// (spinners, repeated lines, progress bars).
     pub low_entropy_threshold: f64,
-    /// How many consecutive low-entropy polls flag a pane as looping.
     pub low_entropy_polls: u32,
-    /// Regexes marking a pane as waiting for a human answer.
     pub waiting_patterns: Vec<String>,
-    /// Regexes marking a session as having finished a unit of work (ticket, epic, PR).
     pub completion_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
-    /// Never type into a pane the user has touched within this many seconds.
     pub user_quiet_secs: u64,
-    /// `notify`: only tell the user. `nudge`: also type the recommended prompt into an idle pane.
     pub intervention: Intervention,
-    /// Close idle, finished panes automatically (compaction). When false the orchestrator only recommends.
     pub auto_compact: bool,
-    /// A finished pane must be idle at a shell prompt for this long before compaction.
     pub compact_after_secs: u64,
 }
 
@@ -73,49 +75,45 @@ pub struct PolicyConfig {
 pub enum Intervention {
     Notify,
     Nudge,
+    Agent,
+}
+
+/// The orchestrator agent: a real Claude Code (or Codex) session with the orc MCP tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// `claude` or `codex`.
+    pub provider: String,
+    pub model: Option<String>,
+    /// Minutes between scheduled `orc agent --once` reviews run by the daemon. 0 disables.
+    pub every_mins: u64,
+    /// Keep one persistent agent session across runs (memory of past decisions).
+    pub persistent_session: bool,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrainConfig {
-    /// Command used to think. `{prompt}` is replaced, or the prompt is passed on stdin when absent.
-    /// Default drives the `claude` CLI headless so the user's existing login is reused.
     pub command: Vec<String>,
-    /// Seconds before a think call is abandoned.
     pub timeout_secs: u64,
-    /// Minutes between unsolicited recommendation passes. 0 disables.
-    pub recommend_every_mins: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContactConfig {
-    /// Channels tried in order: `notification`, `imessage`, `mail`, `command`.
     pub channels: Vec<String>,
-    /// iMessage handle (phone or email) for the `imessage` channel.
     pub imessage_to: String,
-    /// Address for the `mail` channel.
     pub mail_to: String,
-    /// External contact command (the contact plugin). Receives subject as $1 and body on stdin.
     pub command: Vec<String>,
-    /// Minimum seconds between two contacts on the same key, to avoid spamming.
     pub cooldown_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InvariantsConfig {
-    pub self_improvement: bool,
-    pub tickets_opened: bool,
-    pub bug_attribution: bool,
     pub compaction: bool,
     pub docker_health: bool,
-    /// Transcript markers proving the self-improvement review happened.
-    pub self_improvement_markers: Vec<String>,
-    /// Transcript markers proving tickets were opened.
-    pub tickets_opened_markers: Vec<String>,
-    /// Transcript markers proving bug attribution rows were written.
-    pub bug_attribution_markers: Vec<String>,
     /// Repo markers that identify a tla-spec-dev repository (relative to cwd).
     pub tla_repo_markers: Vec<String>,
 }
@@ -125,19 +123,57 @@ pub struct InvariantsConfig {
 pub struct DockerConfig {
     pub check_every_secs: u64,
     pub timeout_secs: u64,
-    /// Consecutive failed checks before Docker is declared frozen.
     pub failures_before_frozen: u32,
-    /// After a Docker restart fails this many times, recommend a machine restart.
     pub restarts_before_reboot: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+/// Prompt texts, loaded from `~/.orc/prompts/*.md` (defaults written on first run).
+#[derive(Debug, Clone, Default)]
 pub struct Prompts {
-    pub self_improvement: String,
-    pub tickets_opened: String,
-    pub bug_attribution: String,
-    pub system: String,
+    pub by_name: std::collections::BTreeMap<String, String>,
+}
+
+impl Prompts {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.by_name.get(name).map(String::as_str)
+    }
+}
+
+/// One state-machine action, from `~/.orc/actions/<name>.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ActionSpec {
+    pub name: String,
+    /// Trigger: `work_completed`, `stop`, `pane_idle`, `pane_closed`.
+    pub on: String,
+    /// Transcript markers; when any is present the action is already satisfied.
+    pub satisfied_by: Vec<String>,
+    /// Only fire when every one of these paths exists under the session's cwd.
+    pub only_in_repo_with: Vec<String>,
+    /// Name of the prompt in `prompts/` typed into the pane (nudge) or given to the agent.
+    pub prompt: String,
+    /// `notify`, `nudge`, or `agent` (hand the decision to the orchestrator agent).
+    pub mode: String,
+    /// Seconds to wait after the trigger before judging, so the agent can finish its own close-out.
+    pub delay_secs: u64,
+    pub once_per_session: bool,
+    pub enabled: bool,
+}
+
+impl Default for ActionSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            on: "work_completed".into(),
+            satisfied_by: vec![],
+            only_in_repo_with: vec![],
+            prompt: String::new(),
+            mode: "notify".into(),
+            delay_secs: 20,
+            once_per_session: true,
+            enabled: true,
+        }
+    }
 }
 
 impl Default for Config {
@@ -146,6 +182,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             watcher: WatcherConfig::default(),
             policy: PolicyConfig::default(),
+            agent: AgentConfig::default(),
             brain: BrainConfig::default(),
             contact: ContactConfig::default(),
             invariants: InvariantsConfig::default(),
@@ -210,6 +247,18 @@ impl Default for PolicyConfig {
     }
 }
 
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            provider: "claude".into(),
+            model: None,
+            every_mins: 30,
+            persistent_session: true,
+            timeout_secs: 600,
+        }
+    }
+}
+
 impl Default for BrainConfig {
     fn default() -> Self {
         Self {
@@ -222,7 +271,6 @@ impl Default for BrainConfig {
                 "".into(),
             ],
             timeout_secs: 180,
-            recommend_every_mins: 0,
         }
     }
 }
@@ -242,30 +290,8 @@ impl Default for ContactConfig {
 impl Default for InvariantsConfig {
     fn default() -> Self {
         Self {
-            self_improvement: true,
-            tickets_opened: true,
-            bug_attribution: true,
             compaction: true,
             docker_health: true,
-            self_improvement_markers: vec![
-                "Skill changes proposed".into(),
-                "specs/results/deferred/".into(),
-                "self-improvement".into(),
-                "SELF-IMPROVEMENT".into(),
-            ],
-            tickets_opened_markers: vec![
-                "gh issue create".into(),
-                "Created issue".into(),
-                "github.com/".into(),
-            ],
-            bug_attribution_markers: vec![
-                "attribution.yaml".into(),
-                "kind: CATCH".into(),
-                "kind: REACH".into(),
-                "kind: BLIND".into(),
-                "kind: PRICE".into(),
-                "bug_attribution".into(),
-            ],
             tla_repo_markers: vec!["specs/".into(), "test_graph/".into()],
         }
     }
@@ -282,26 +308,6 @@ impl Default for DockerConfig {
     }
 }
 
-impl Default for Prompts {
-    fn default() -> Self {
-        Self {
-            self_improvement: "This session's unit of work is complete. Before anything else, run the tla-spec-dev session review: \
-re-read this session for defects found, blind spots, and skill friction; write attribution rows (CATCH / REACH / BLIND / PRICE) \
-to specs/results/deferred/<ticket>.yaml; record `## Skill changes proposed`; and open one GitHub issue per self-improvement item \
-with the git-issue skill. Finish by listing every file written and every issue opened.".into(),
-            tickets_opened: "Work finished but no ticket was opened. Open the follow-up GitHub issues now with the git-issue skill \
-(one per deferred finding or self-improvement item) and list their URLs.".into(),
-            bug_attribution: "Before closing: this is a tla-spec-dev repository and no bug attribution rows were written. Add CATCH rows \
-for every defect found this session (channel, area, pinned_by) and REACH/BLIND rows for anything that could not be checked, per \
-skills/spec-double-2/references/bug_attribution.md. Then continue the close-out.".into(),
-            system: "You are the iTerm orchestrator: a calm, terse operator who watches every terminal on this Mac. \
-You are given a snapshot of each pane (provider, state, recent screen, last message). Answer the question precisely, \
-cite panes by name, and never invent output that is not in the snapshot. When asked for recommendations, give at most \
-three, each one actionable in a single sentence.".into(),
-        }
-    }
-}
-
 fn random_token() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -312,38 +318,212 @@ fn random_token() -> String {
     format!("{:x}{:x}", nanos ^ (pid << 64), nanos.rotate_left(17) ^ pid)
 }
 
+// ---- default prompts and actions, written on first run ------------------------------------
+
+pub const DEFAULT_PROMPTS: &[(&str, &str)] = &[
+    ("self_improvement", "This session's unit of work is complete. Before anything else, run the tla-spec-dev session review: \
+re-read this session for defects found, blind spots, and skill friction; write attribution rows (CATCH / REACH / BLIND / PRICE) \
+to specs/results/deferred/<ticket>.yaml; record `## Skill changes proposed`; and open one GitHub issue per self-improvement item \
+with the git-issue skill. Finish by listing every file written and every issue opened.\n"),
+    ("tickets_opened", "Work finished but no ticket was opened. Open the follow-up GitHub issues now with the git-issue skill \
+(one per deferred finding or self-improvement item) and list their URLs.\n"),
+    ("bug_attribution", "Before closing: this is a tla-spec-dev repository and no bug attribution rows were written. Add CATCH rows \
+for every defect found this session (channel, area, pinned_by) and REACH/BLIND rows for anything that could not be checked, per \
+skills/spec-double-2/references/bug_attribution.md. Then continue the close-out.\n"),
+    ("scheduled_review", "Scheduled review. Use the orc tools: list the sessions and panes, read the transcript tail of any session \
+that stopped or completed since your last review, and check each pending action on each session. For every action you judge \
+unsatisfied, either nudge the pane (if it is idle and the user is not typing there) or notify the user, then record the outcome \
+with set_session_action. Append anything worth remembering to memory. Reply with a short summary.\n"),
+    ("orchestrator", include_str!("../templates/orchestrator.md")),
+];
+
+pub fn builtin_actions() -> Vec<ActionSpec> {
+    vec![
+        ActionSpec {
+            name: "self_improvement".into(),
+            on: "work_completed".into(),
+            satisfied_by: vec![
+                "Skill changes proposed".into(),
+                "specs/results/deferred/".into(),
+                "self-improvement".into(),
+                "SELF-IMPROVEMENT".into(),
+            ],
+            prompt: "self_improvement".into(),
+            ..Default::default()
+        },
+        ActionSpec {
+            name: "tickets_opened".into(),
+            on: "work_completed".into(),
+            satisfied_by: vec![
+                "gh issue create".into(),
+                "Created issue".into(),
+                "github.com/".into(),
+            ],
+            prompt: "tickets_opened".into(),
+            ..Default::default()
+        },
+        ActionSpec {
+            name: "bug_attribution".into(),
+            on: "work_completed".into(),
+            satisfied_by: vec![
+                "attribution.yaml".into(),
+                "kind: CATCH".into(),
+                "kind: REACH".into(),
+                "kind: BLIND".into(),
+                "kind: PRICE".into(),
+                "bug_attribution".into(),
+            ],
+            only_in_repo_with: vec!["specs/".into()],
+            prompt: "bug_attribution".into(),
+            ..Default::default()
+        },
+    ]
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         home_dir().join("config.toml")
     }
-
     pub fn db_path() -> PathBuf {
         home_dir().join("orc.sqlite")
     }
-
     pub fn log_dir() -> PathBuf {
         home_dir().join("logs")
     }
+    pub fn prompts_dir() -> PathBuf {
+        home_dir().join("prompts")
+    }
+    pub fn actions_dir() -> PathBuf {
+        home_dir().join("actions")
+    }
+    pub fn sessions_dir() -> PathBuf {
+        home_dir().join("sessions")
+    }
+    pub fn agent_dir() -> PathBuf {
+        home_dir().join("agent")
+    }
+    pub fn memory_path() -> PathBuf {
+        home_dir().join("memory.md")
+    }
+    pub fn restarts_path() -> PathBuf {
+        home_dir().join("restarts.jsonl")
+    }
 
-    /// Load the config, writing defaults (with a fresh token) when it does not exist.
+    /// Load the config, materialising the whole `~/.orc` layout with defaults when missing.
     pub fn load_or_init() -> Result<Self> {
         let path = Self::path();
-        if path.exists() {
+        let mut cfg = if path.exists() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("read {}", path.display()))?;
-            let cfg: Config =
-                toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-            return Ok(cfg);
-        }
-        let cfg = Config::default();
-        cfg.save()?;
+            toml::from_str::<Config>(&text).with_context(|| format!("parse {}", path.display()))?
+        } else {
+            let cfg = Config::default();
+            cfg.save()?;
+            cfg
+        };
+        Self::init_layout()?;
+        cfg.prompts = Self::load_prompts()?;
         Ok(cfg)
+    }
+
+    pub fn init_layout() -> Result<()> {
+        for d in [
+            Self::log_dir(),
+            Self::prompts_dir(),
+            Self::actions_dir(),
+            Self::sessions_dir(),
+            Self::agent_dir(),
+        ] {
+            std::fs::create_dir_all(&d)?;
+        }
+        for (name, text) in DEFAULT_PROMPTS {
+            let p = Self::prompts_dir().join(format!("{name}.md"));
+            if !p.exists() {
+                std::fs::write(&p, text)?;
+            }
+        }
+        if std::fs::read_dir(Self::actions_dir())?.next().is_none() {
+            for a in builtin_actions() {
+                std::fs::write(
+                    Self::actions_dir().join(format!("{}.toml", a.name)),
+                    toml::to_string_pretty(&a)?,
+                )?;
+            }
+        }
+        for f in ["CLAUDE.md", "AGENTS.md"] {
+            let p = home_dir().join(f);
+            if !p.exists() {
+                std::fs::write(&p, include_str!("../templates/orchestrator.md"))?;
+            }
+        }
+        if !Self::memory_path().exists() {
+            std::fs::write(Self::memory_path(), "# Orchestrator memory\n\nAppend-only notes the orchestrator agent keeps between runs.\n")?;
+        }
+        Ok(())
+    }
+
+    pub fn load_prompts() -> Result<Prompts> {
+        let mut p = Prompts::default();
+        for (name, text) in DEFAULT_PROMPTS {
+            p.by_name.insert((*name).into(), (*text).into());
+        }
+        if let Ok(rd) = std::fs::read_dir(Self::prompts_dir()) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) == Some("md") {
+                    if let (Some(stem), Ok(text)) = (
+                        path.file_stem().and_then(|s| s.to_str()),
+                        std::fs::read_to_string(&path),
+                    ) {
+                        p.by_name.insert(stem.to_string(), text);
+                    }
+                }
+            }
+        }
+        Ok(p)
+    }
+
+    /// Actions from `~/.orc/actions/*.toml`; built-ins when the directory is empty or missing.
+    pub fn load_actions() -> Vec<ActionSpec> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(Self::actions_dir()) {
+            let mut paths: Vec<_> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("toml"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                match std::fs::read_to_string(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|t| toml::from_str::<ActionSpec>(&t).map_err(Into::into))
+                {
+                    Ok(mut a) => {
+                        if a.name.is_empty() {
+                            a.name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("action")
+                                .to_string();
+                        }
+                        if a.enabled {
+                            out.push(a);
+                        }
+                    }
+                    Err(e) => tracing::warn!("bad action {}: {e:#}", path.display()),
+                }
+            }
+        }
+        if out.is_empty() {
+            builtin_actions()
+        } else {
+            out
+        }
     }
 
     pub fn save(&self) -> Result<()> {
         let path = Self::path();
         std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::create_dir_all(Self::log_dir())?;
         let text = toml::to_string_pretty(self)?;
         std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
         Ok(())
@@ -351,5 +531,27 @@ impl Config {
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.server.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_actions_have_prompts() {
+        let p = Config::load_prompts().unwrap();
+        for a in builtin_actions() {
+            assert!(p.get(&a.prompt).is_some(), "missing prompt for {}", a.name);
+        }
+    }
+
+    #[test]
+    fn action_spec_round_trips_toml() {
+        let a = builtin_actions().remove(2);
+        let text = toml::to_string_pretty(&a).unwrap();
+        let back: ActionSpec = toml::from_str(&text).unwrap();
+        assert_eq!(a, back);
+        assert_eq!(back.only_in_repo_with, vec!["specs/".to_string()]);
     }
 }

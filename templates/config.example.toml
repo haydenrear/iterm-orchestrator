@@ -1,4 +1,5 @@
-# ~/.iterm-orchestrator/config.toml — every key is optional; defaults are shown.
+# ~/.orc/config.toml — every key optional; defaults shown. Prompts live in ~/.orc/prompts/,
+# actions in ~/.orc/actions/, the agent's instructions in ~/.orc/CLAUDE.md.
 
 [server]
 port = 47621
@@ -7,33 +8,33 @@ token = "generated-on-first-run"
 [watcher]
 poll_secs = 3
 tail_lines = 80
-stall_secs = 600            # processing + no screen change this long -> stalled
-low_entropy_threshold = 2.0 # bits/char over the changed lines
-low_entropy_polls = 100     # consecutive low-entropy polls (~5 min) -> loop
-# waiting_patterns / completion_patterns: regex lists, see `orc config` for defaults
+stall_secs = 600
+low_entropy_threshold = 2.0
+low_entropy_polls = 100
 
 [policy]
-user_quiet_secs = 120       # never type into a pane you touched this recently
-intervention = "notify"     # or "nudge": type the repair prompt into idle panes
-auto_compact = false        # true: close finished idle panes after compact_after_secs
+user_quiet_secs = 120
+intervention = "notify"      # default for the built-in attention notices
+auto_compact = false
 compact_after_secs = 1800
 
-[brain]
+[agent]
+provider = "claude"          # or "codex"
+# model = "claude-opus-5-5"
+every_mins = 30              # scheduled `orc agent --once` with prompts/scheduled_review.md; 0 disables
+persistent_session = true
+timeout_secs = 600
+
+[brain]                      # `orc ask`: quick snapshot answers, no tools
 command = ["claude", "-p", "--output-format", "json", "--tools", ""]
 timeout_secs = 180
-recommend_every_mins = 0    # >0: unsolicited recommendations through the contact channels
 
 [contact]
-channels = ["notification"] # tried in order: notification | imessage | mail | command
-imessage_to = ""            # e.g. "+15551234567"
-mail_to = ""
-command = []                # your contact plugin: argv; subject is appended, body on stdin
+channels = ["command"]       # notification | imessage | mail | command
+command = ["orc-contact"]    # the orc-contact skill; subject appended, body on stdin
 cooldown_secs = 900
 
 [invariants]
-self_improvement = true
-tickets_opened = true
-bug_attribution = true
 compaction = true
 docker_health = true
 
@@ -42,7 +43,3 @@ check_every_secs = 60
 timeout_secs = 15
 failures_before_frozen = 3
 restarts_before_reboot = 2
-
-[prompts]
-# self_improvement, tickets_opened, bug_attribution: what gets typed into a pane on a nudge
-# system: the brain's standing instructions

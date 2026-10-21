@@ -73,8 +73,8 @@ const CLAUDE_EVENTS: &[&str] = &[
 ];
 
 /// Add the relay to every Claude Code hook event in `settings`, idempotently.
-pub fn merge_claude_hooks(settings: &mut serde_json::Value, script: &str) -> usize {
-    let cmd = format!("\"{script}\" claude");
+pub fn merge_claude_hooks(settings: &mut serde_json::Value, orc_bin: &str) -> usize {
+    let cmd = format!("\"{orc_bin}\" hook claude");
     let hooks = settings
         .as_object_mut()
         .expect("settings object")
@@ -141,7 +141,7 @@ pub fn install(cfg: &Config, apply_hooks: bool, load: bool) -> Result<()> {
             chrono::Utc::now().format("%Y%m%d%H%M%S")
         ));
         std::fs::write(&backup, &text)?;
-        let added = merge_claude_hooks(&mut v, &hook_path.to_string_lossy());
+        let added = merge_claude_hooks(&mut v, &orc_bin);
         std::fs::write(&settings_path, serde_json::to_string_pretty(&v)?)?;
         println!(
             "merged {added} hook group(s) into {} (backup at {})",
@@ -161,7 +161,7 @@ pub fn install(cfg: &Config, apply_hooks: bool, load: bool) -> Result<()> {
     }
 
     if load {
-        let uid = unsafe { libc_getuid() };
+        let uid = unsafe { getuid() };
         let domain = format!("gui/{uid}");
         let _ = std::process::Command::new("launchctl")
             .args(["bootout", &domain, &plist_path.to_string_lossy()])
@@ -187,8 +187,7 @@ pub fn install(cfg: &Config, apply_hooks: bool, load: bool) -> Result<()> {
 }
 
 extern "C" {
-    #[link_name = "getuid"]
-    fn libc_getuid() -> u32;
+    pub fn getuid() -> u32;
 }
 
 #[cfg(test)]

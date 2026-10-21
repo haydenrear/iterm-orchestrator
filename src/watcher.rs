@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, RwLock};
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
 use crate::iterm::{inspect_tty, Iterm};
+use crate::session::{pane_key, SessionState, Sessions};
 use crate::snapshot::{detect_provider, Classifier, PaneHistory, PaneState};
 use crate::state::Store;
 
@@ -37,6 +38,7 @@ pub enum Signal {
 }
 
 pub type Registry = Arc<RwLock<HashMap<String, PaneHistory>>>;
+pub type SessionBook = Arc<RwLock<Sessions>>;
 
 #[derive(Clone)]
 pub struct Watcher<I: Iterm + Clone + 'static> {
@@ -44,20 +46,56 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     pub iterm: I,
     pub store: Store,
     pub registry: Registry,
+    pub sessions: SessionBook,
     pub classifier: Arc<Classifier>,
     pub signals: broadcast::Sender<Signal>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
-    pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Self {
+    pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Result<Self> {
         let (tx, _) = broadcast::channel(256);
-        Self {
+        let sessions = Sessions::load(&Config::sessions_dir())?;
+        Ok(Self {
             classifier: Arc::new(Classifier::new(&cfg.watcher)),
             cfg,
             iterm,
             store,
             registry: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(sessions)),
             signals: tx,
+        })
+    }
+
+    /// Update the session record behind a pane. `f` returns a reason string when it changed something.
+    async fn with_session<F: FnOnce(&mut crate::session::SessionRecord, chrono::DateTime<Utc>)>(
+        &self,
+        pane: &PaneHistory,
+        f: F,
+    ) {
+        let now = Utc::now();
+        let mut book = self.sessions.write().await;
+        let key = match &pane.agent_session_id {
+            Some(id) => book.bind(&pane.id, id, now),
+            None => pane_key(&pane.id),
+        };
+        let r = book.get_or_create(
+            &key,
+            pane.provider.as_str(),
+            Some(&pane.id),
+            &pane.name,
+            now,
+        );
+        r.name = pane.name.clone();
+        r.last_seen = now;
+        if pane.cwd.is_some() {
+            r.cwd = pane.cwd.clone();
+        }
+        if pane.transcript_path.is_some() {
+            r.transcript_path = pane.transcript_path.clone();
+        }
+        f(r, now);
+        if let Err(e) = book.save(&key) {
+            tracing::warn!("save session {key}: {e:#}");
         }
     }
 
@@ -87,6 +125,14 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                     .store
                     .close_pane(&id, p.last_assistant_message.as_deref());
                 let _ = self.store.event("pane_closed", Some(&id), &p.name);
+                if p.provider.is_agent() {
+                    let mut book = self.sessions.write().await;
+                    if let Some(r) = book.by_pane_mut(&id) {
+                        r.transition(SessionState::Closed, "pane closed", now);
+                        let sid = r.id.clone();
+                        let _ = book.save(&sid);
+                    }
+                }
                 self.emit(Signal::PaneClosed(id));
             }
         }
@@ -124,6 +170,11 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 let _ = self
                     .store
                     .event("work_completed", Some(&s.id), "screen pattern");
+                let snapshot = entry.clone();
+                self.with_session(&snapshot, |r, now| {
+                    r.transition(SessionState::Completed, "completion pattern on screen", now);
+                })
+                .await;
                 self.emit(Signal::WorkCompleted {
                     pane_id: s.id.clone(),
                 });
@@ -157,11 +208,20 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 });
             }
             let _ = self.store.upsert_pane(entry);
+            if entry.provider.is_agent() && (is_new || before != after) {
+                let snapshot = entry.clone();
+                self.with_session(&snapshot, |r, now| {
+                    if snapshot.state == PaneState::Working && r.state != SessionState::Active {
+                        r.transition(SessionState::Active, "pane working", now);
+                    }
+                })
+                .await;
+            }
         }
         Ok(())
     }
 
-    /// Fold a hook event into the pane it belongs to.
+    /// Fold a hook event into the pane it belongs to, and into its session record.
     pub async fn ingest(&self, ev: AgentEvent) {
         let mut reg = self.registry.write().await;
         let Some(p) = reg.get_mut(&ev.pane_id) else {
@@ -190,34 +250,70 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             Some(&ev.pane_id),
             ev.tool_name.as_deref().unwrap_or(""),
         );
+        let mut completed_now = false;
         if ev.is_user_prompt() {
             p.last_user_input = Some(ev.at);
             p.completed_at = None;
-            self.emit(Signal::UserPrompt {
-                pane_id: ev.pane_id.clone(),
-            });
         } else if ev.is_stop() {
             if let Some(path) = &p.transcript_path {
                 if let Some(m) = hooks::last_assistant_message(path, 2 << 20) {
                     if self.classifier.is_completion(&m) && p.completed_at.is_none() {
                         p.completed_at = Some(ev.at);
+                        completed_now = true;
                         let _ = self
                             .store
                             .event("work_completed", Some(&ev.pane_id), "transcript");
-                        self.emit(Signal::WorkCompleted {
-                            pane_id: ev.pane_id.clone(),
-                        });
                     }
                     p.last_assistant_message = Some(m);
                 }
             } else if let Some(m) = &ev.message {
                 p.last_assistant_message = Some(m.clone());
             }
+        }
+        let _ = self.store.upsert_pane(p);
+        let snapshot = p.clone();
+        drop(reg);
+
+        let is_prompt = ev.is_user_prompt();
+        let is_stop = ev.is_stop();
+        let event_name = ev.event.clone();
+        self.with_session(&snapshot, |r, now| {
+            if is_prompt {
+                r.note_prompt(now);
+            } else if is_stop {
+                r.note_stop(now, snapshot.last_assistant_message.clone());
+                if completed_now {
+                    r.transition(
+                        SessionState::Completed,
+                        "completion pattern in last message",
+                        now,
+                    );
+                }
+            } else if matches!(
+                event_name.as_str(),
+                "PostToolUse" | "PreToolUse" | "Notification" | "SessionStart"
+            ) && r.state != SessionState::Active
+            {
+                r.transition(SessionState::Active, &event_name, now);
+            }
+        })
+        .await;
+
+        if is_prompt {
+            self.emit(Signal::UserPrompt {
+                pane_id: ev.pane_id.clone(),
+            });
+        }
+        if completed_now {
+            self.emit(Signal::WorkCompleted {
+                pane_id: ev.pane_id.clone(),
+            });
+        }
+        if is_stop {
             self.emit(Signal::TurnComplete {
                 pane_id: ev.pane_id.clone(),
             });
         }
-        let _ = self.store.upsert_pane(p);
     }
 
     /// Type into a pane only when the agent is idle and the user has not touched it recently.
