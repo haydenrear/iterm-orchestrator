@@ -1,0 +1,145 @@
+# Bug attribution for orc. Schema: tla-spec-dev skills/spec-double-2/references/bug_attribution.md
+# (CATCH section 4, REACH 5, BLIND 6, instrument defects 6a). This repository has no
+# specs/deferred_findings.yaml, so every kind lives here. Anchors are Internal.<Action> from
+# specs/program_model/Internal.tla, or UNMODELED/<bin>. An empty unenforced_on or
+# could_not_have_caught would be a claim; where not enumerated the value is UNDECIDED.
+
+schema_version: 1
+seeded_at: "2026-10-22"
+
+catch:
+  - id: ORC-DF-01
+    summary: "A pane already showing a permission question when orc first sees it is classified waiting_for_user but the user is never contacted."
+    anchor: Internal.Poll
+    channel: test-graph
+    channel_note: "orcContainer / orc.attention.waiting went red on its first run"
+    area: "watcher first-poll state announcement (poll_once suppressed StateChanged when is_new)"
+    impact: "after every daemon or machine restart, all waiting panes are new, so none is announced"
+    fixed_by: "src/watcher.rs should_announce"
+    pinned_by:
+      - "test_graph orc.attention.waiting"
+      - "src/watcher.rs tests::new_panes_announce_only_attention_states"
+      - "TLC Internal.WaitingIsAnnounced (mutation restoring the old rule is caught in 4 steps)"
+    skill_change: none
+
+  - id: ORC-DF-02
+    summary: "POST /hook with a JSON envelope lacking `provider` was rejected 400; the provider was only in the path."
+    anchor: UNMODELED/hook-envelope
+    channel: operator-running-own-instrument
+    channel_note: "curl smoke against a scratch daemon"
+    area: "hooks::HookEnvelope deserialization"
+    fixed_by: "#[serde(default)] provider, filled from the path"
+    pinned_by: "test_graph orc.session.lifecycle (posts envelopes through the real endpoint)"
+    skill_change: none
+
+  - id: ORC-DF-03
+    summary: "`orc send $ITERM_SESSION_ID ...` failed: pane resolution did not strip the w0t4p0: prefix."
+    anchor: UNMODELED/cli-pane-reference
+    channel: operator-running-own-instrument
+    area: "server::resolve_pane"
+    fixed_by: "normalize through hooks::normalize_pane_id"
+    pinned_by: "src/server.rs tests::resolves_by_prefix_name_or_index"
+    skill_change: none
+
+  - id: ORC-DF-04
+    summary: "Pane resolution matched a name substring before a 1-based index, so `orc send 2` picked the wrong pane."
+    anchor: UNMODELED/cli-pane-reference
+    channel: the-suite
+    area: "server::resolve_pane ordering"
+    pinned_by: "src/server.rs tests::resolves_by_prefix_name_or_index"
+    skill_change: none
+
+  - id: ORC-DF-05
+    summary: "Low-entropy loop detection never fired on spinners redrawn in place; only scrolled lines were scored."
+    anchor: UNMODELED/pane-classification
+    anchor_note: "MODELABLE: Poll models asking only; loop and stall classification are outside the model"
+    channel: the-suite
+    area: "snapshot::PaneHistory::observe"
+    fixed_by: "delta_lines + normalize_line novelty scoring"
+    pinned_by: "src/snapshot.rs tests::low_entropy_loop_after_streak, tests::normalizes_spinner_frames"
+    skill_change: none
+
+  - id: ORC-DF-06
+    summary: "`orc ask` returned raw JSON: newer `claude -p --output-format json` prints an array ending in a result object."
+    anchor: UNMODELED/agent-cli-output
+    channel: operator-running-own-instrument
+    area: "brain::extract_text"
+    pinned_by: "src/brain.rs tests::extracts_claude_json_or_plain"
+    skill_change: none
+
+  - id: ORC-DF-07
+    summary: "A positional prompt after `--tools \"\"` was swallowed by the variadic flag, so `claude -p` saw no input."
+    anchor: UNMODELED/agent-cli-output
+    channel: operator-running-own-instrument
+    area: "brain::Brain::think argv construction"
+    fixed_by: "prompt goes on stdin"
+    pin_note: "no automated pin; the brain needs a logged-in claude CLI, which the container does not have"
+    skill_change: none
+
+  - id: ORC-DF-08
+    summary: "Agent-written memory notes were appended with a doubled list marker (`- - ...`)."
+    anchor: UNMODELED/memory
+    channel: operator-doing-the-work
+    area: "server::memory_put"
+    pin_note: "cosmetic; no pin"
+    skill_change: none
+
+reach:
+  - invariant: "Internal.UserPrecedence: orc never types into a busy pane or one the user touched within policy.user_quiet_secs"
+    enforced_on:
+      - "Watcher::safe_write, used by /send without force, /nudge, MCP send_to_pane and nudge, Engine::act mode=nudge"
+      - "test_graph orc.user.precedence"
+      - "TLC Internal.UserPrecedence"
+    unenforced_on:
+      - "/send and MCP send_to_pane with force=true (by design, user-requested)"
+      - "recover iterm / recover mac: quits every pane regardless of activity (gated only by yes=true)"
+      - "Engine::sweep with auto_compact=true closes panes; it checks user activity but not a busy agent state other than idle classification"
+      - "the AppleScript adapter itself: write_text is not re-checked at the moment of writing, so a prompt typed between the check and the write is not seen (race window ~ one osascript call)"
+    enumerated_by: "reading every caller of Iterm::write_text and Iterm::close_session on 2026-10-22"
+
+  - invariant: "Internal.WaitingIsAnnounced: every pane classified waiting_for_user has been announced to the user"
+    enforced_on:
+      - "Watcher::poll_once via should_announce -> Engine::attention"
+      - "test_graph orc.attention.waiting"
+      - "TLC Internal.WaitingIsAnnounced"
+    unenforced_on:
+      - "Contact cooldown: notify key waiting:<pane> is suppressed for contact.cooldown_secs (900s default), so a second question on the same pane within 15 minutes is classified but NOT announced. The model has no cooldown."
+      - "A question that appears and is answered between two polls (poll_secs) is never classified."
+      - "Contact delivery failure: notify errors are dropped (`let _ =`), so 'announced' means attempted, not delivered."
+    enumerated_by: "reading Engine::attention and Contact::notify on 2026-10-22"
+
+blind:
+  - case: "test_graph orcContainer (all nodes)"
+    passes: true
+    could_not_have_caught:
+      - "any defect in the AppleScript adapter: the container uses the fake iTerm backend, so osascript, iTerm2 session ids, `write text` quoting and `is processing` semantics are never executed"
+      - "drift in the real Claude Code hook payload shape: payloads are synthesized by the node, not captured from claude"
+      - "launchd, `orc ensure`, plugin hooks.json wiring and the skill-script installer"
+      - "the orchestrator agent and `orc ask`: no logged-in claude CLI inside the container"
+    why: "fixture construction: the testbed replaces every macOS boundary"
+
+  - case: "test_graph orc.actions.on-completion"
+    passes: true
+    could_not_have_caught:
+      - "mode = nudge and mode = agent: the container's actions run in mode = notify"
+      - "markers beyond the 8 MiB transcript tail that judge() scans"
+    why: "the container config chooses the non-typing mode so the node can assert on contacts"
+
+  - case: "test_graph orc.user.precedence"
+    passes: true
+    could_not_have_caught:
+      - "the check-then-write race in safe_write (see REACH UserPrecedence)"
+      - "user activity that produces no UserPromptSubmit hook (typing at a shell prompt, codex or gemini panes)"
+    why: "user activity is only observable through hooks; the fake backend has no keystrokes"
+
+instrument_defects:
+  - id: ORC-TG-01
+    summary: "test_graph helper api() JSON-decoded every reply; /hook answers plain `ok`, so orc.session.lifecycle errored on a working daemon."
+    red_was_about: "the instrument, not orc"
+    fixed_by: "test_graph/support/orc_tg.py _decode"
+
+skill_changes_proposed:
+  - unit: tla-spec-dev
+    path: "skills/spec-double-2 scaffold template specs/program_model/tests/test_program_model_onboarding.py"
+    hit: "The scaffolded test fails on the minimum baseline: it requires External.tla and testgraph_bindings.yml, which the docstring and SKILL.md call optional (scaffold project --full)."
+    proposed: "skipif the optional layer is absent, as applied in this repository"

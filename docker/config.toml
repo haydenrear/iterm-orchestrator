@@ -1,0 +1,27 @@
+# Container test config: fast polls, no docker probe, no scheduled agent, contacts to a file.
+[server]
+bind = "0.0.0.0"
+port = 47621
+token = "orc-test-token"
+
+[watcher]
+poll_secs = 1
+stall_secs = 30
+
+[policy]
+user_quiet_secs = 3
+intervention = "notify"
+auto_compact = false
+compact_after_secs = 5
+
+[agent]
+every_mins = 0
+
+[contact]
+channels = ["command"]
+command = ["/bin/sh", "-c", "{ printf '%s\\t' \"$0\"; tr '\\n' ' '; echo; } >> /orc/contacts.log"]
+cooldown_secs = 0
+
+[invariants]
+compaction = true
+docker_health = false

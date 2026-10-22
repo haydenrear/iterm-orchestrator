@@ -43,6 +43,8 @@ pub trait Iterm: Send + Sync {
         name: Option<&str>,
     ) -> impl Future<Output = Result<String>> + Send;
     fn is_running(&self) -> impl Future<Output = bool> + Send;
+    /// Foreground process and cwd of a session.
+    fn inspect(&self, s: &Session) -> impl Future<Output = TtyInfo> + Send;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,6 +131,10 @@ pub fn parse_session_listing(raw: &str) -> Vec<Session> {
 }
 
 impl Iterm for AppleScriptIterm {
+    async fn inspect(&self, s: &Session) -> TtyInfo {
+        inspect_tty(&s.tty).await
+    }
+
     async fn list_sessions(&self) -> Result<Vec<Session>> {
         let script = format!(
             r#"tell application "iTerm2"
@@ -305,5 +311,223 @@ mod tests {
         assert_eq!(quote(r#"a"b\c"#), r#""a\"b\\c""#);
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("/Users/x/repo"), "/Users/x/repo");
+    }
+}
+
+// ---- Fake backend: a directory standing in for iTerm2, for tests and containers -------------
+
+/// `ORC_ITERM=fake` with `ORC_FAKE_ITERM_DIR=<dir>`:
+/// - `<dir>/sessions.json`: `[{id, name, tty, processing, at_prompt, cwd, command, screen}]`,
+///   edited by the test to script panes;
+/// - `<dir>/writes.jsonl`: one `{id, text, at}` line per `write_text`;
+/// - close removes the entry; open_tab appends one.
+#[derive(Debug, Clone)]
+pub struct FakeIterm {
+    pub dir: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FakeSession {
+    pub id: String,
+    pub name: String,
+    pub tty: String,
+    pub processing: bool,
+    pub at_prompt: bool,
+    pub cwd: Option<String>,
+    pub command: String,
+    pub screen: String,
+}
+
+impl FakeIterm {
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.join("sessions.json")
+    }
+    fn load(&self) -> Result<Vec<FakeSession>> {
+        let text = std::fs::read_to_string(self.path()).unwrap_or_else(|_| "[]".into());
+        Ok(serde_json::from_str(&text).context("parse fake sessions.json")?)
+    }
+    fn save(&self, v: &[FakeSession]) -> Result<()> {
+        let tmp = self.path().with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
+        std::fs::rename(tmp, self.path())?;
+        Ok(())
+    }
+}
+
+impl Iterm for FakeIterm {
+    async fn list_sessions(&self) -> Result<Vec<Session>> {
+        Ok(self
+            .load()?
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| Session {
+                id: f.id,
+                window: 1,
+                tab: i as i64 + 1,
+                name: f.name,
+                tty: f.tty,
+                processing: f.processing,
+                at_prompt: f.at_prompt,
+            })
+            .collect())
+    }
+    async fn contents(&self, id: &str) -> Result<String> {
+        self.load()?
+            .into_iter()
+            .find(|f| f.id == id)
+            .map(|f| f.screen)
+            .ok_or_else(|| anyhow!("session not found"))
+    }
+    async fn write_text(&self, id: &str, text: &str, _newline: bool) -> Result<()> {
+        use std::io::Write;
+        if !self.load()?.iter().any(|f| f.id == id) {
+            return Err(anyhow!("session not found"));
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("writes.jsonl"))?;
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({ "id": id, "text": text, "at": chrono::Utc::now().to_rfc3339() })
+        )?;
+        Ok(())
+    }
+    async fn close_session(&self, id: &str) -> Result<()> {
+        let mut v = self.load()?;
+        v.retain(|f| f.id != id);
+        self.save(&v)
+    }
+    async fn select_session(&self, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn open_tab(&self, dir: &str, command: &str, name: Option<&str>) -> Result<String> {
+        let mut v = self.load()?;
+        let id = format!("FAKE-{:04}", v.len() + 1);
+        v.push(FakeSession {
+            id: id.clone(),
+            name: name.unwrap_or("tab").into(),
+            tty: format!("/dev/fake{}", v.len()),
+            at_prompt: true,
+            cwd: Some(dir.into()),
+            command: command.into(),
+            ..Default::default()
+        });
+        self.save(&v)?;
+        Ok(id)
+    }
+    async fn is_running(&self) -> bool {
+        self.path().exists()
+    }
+    async fn inspect(&self, s: &Session) -> TtyInfo {
+        let f = self
+            .load()
+            .ok()
+            .and_then(|v| v.into_iter().find(|f| f.id == s.id));
+        TtyInfo {
+            pid: None,
+            command: f.as_ref().map(|f| f.command.clone()).unwrap_or_default(),
+            cwd: f.and_then(|f| f.cwd),
+        }
+    }
+}
+
+/// The adapter the daemon runs: AppleScript by default, the fake directory when `ORC_ITERM=fake`.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    AppleScript(AppleScriptIterm),
+    Fake(FakeIterm),
+}
+
+impl Backend {
+    pub fn from_env() -> Self {
+        if std::env::var("ORC_ITERM").as_deref() == Ok("fake") {
+            let dir = std::env::var("ORC_FAKE_ITERM_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| crate::config::home_dir().join("fake-iterm"));
+            let _ = std::fs::create_dir_all(&dir);
+            Backend::Fake(FakeIterm { dir })
+        } else {
+            Backend::AppleScript(AppleScriptIterm)
+        }
+    }
+}
+
+macro_rules! delegate {
+    ($self:ident, $b:ident => $e:expr) => {
+        match $self {
+            Backend::AppleScript($b) => $e,
+            Backend::Fake($b) => $e,
+        }
+    };
+}
+
+impl Iterm for Backend {
+    async fn list_sessions(&self) -> Result<Vec<Session>> {
+        delegate!(self, b => b.list_sessions().await)
+    }
+    async fn contents(&self, id: &str) -> Result<String> {
+        delegate!(self, b => b.contents(id).await)
+    }
+    async fn write_text(&self, id: &str, text: &str, newline: bool) -> Result<()> {
+        delegate!(self, b => b.write_text(id, text, newline).await)
+    }
+    async fn close_session(&self, id: &str) -> Result<()> {
+        delegate!(self, b => b.close_session(id).await)
+    }
+    async fn select_session(&self, id: &str) -> Result<()> {
+        delegate!(self, b => b.select_session(id).await)
+    }
+    async fn open_tab(&self, dir: &str, command: &str, name: Option<&str>) -> Result<String> {
+        delegate!(self, b => b.open_tab(dir, command, name).await)
+    }
+    async fn is_running(&self) -> bool {
+        delegate!(self, b => b.is_running().await)
+    }
+    async fn inspect(&self, s: &Session) -> TtyInfo {
+        delegate!(self, b => b.inspect(s).await)
+    }
+}
+
+#[cfg(test)]
+mod fake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = FakeIterm {
+            dir: dir.path().to_path_buf(),
+        };
+        f.save(&[FakeSession {
+            id: "A".into(),
+            name: "x (claude)".into(),
+            screen: "hi".into(),
+            cwd: Some("/r".into()),
+            ..Default::default()
+        }])
+        .unwrap();
+        assert_eq!(f.list_sessions().await.unwrap().len(), 1);
+        assert_eq!(f.contents("A").await.unwrap(), "hi");
+        f.write_text("A", "yes", true).await.unwrap();
+        assert!(std::fs::read_to_string(dir.path().join("writes.jsonl"))
+            .unwrap()
+            .contains("\"yes\""));
+        assert!(f.write_text("B", "no", true).await.is_err());
+        let id = f
+            .open_tab("/w", "claude --resume s", Some("n"))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.inspect(&f.list_sessions().await.unwrap()[1])
+                .await
+                .cwd
+                .as_deref(),
+            Some("/w")
+        );
+        f.close_session(&id).await.unwrap();
+        assert_eq!(f.list_sessions().await.unwrap().len(), 1);
     }
 }

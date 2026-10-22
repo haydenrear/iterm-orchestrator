@@ -649,7 +649,15 @@ async fn memory_put<I: Iterm + Clone + 'static>(
             .append(true)
             .open(&path)
             .map_err(internal)?;
-        writeln!(f, "\n- {} — {}", Utc::now().format("%Y-%m-%d %H:%M"), req.content.trim().trim_start_matches(['-', '*', ' ']).trim())
+        writeln!(
+            f,
+            "\n- {} — {}",
+            Utc::now().format("%Y-%m-%d %H:%M"),
+            req.content
+                .trim()
+                .trim_start_matches(['-', '*', ' '])
+                .trim()
+        )
         .map_err(internal)?;
     }
     let _ = app.watcher.store.event("memory", None, &req.content);
@@ -676,7 +684,7 @@ async fn actions<I: Iterm + Clone + 'static>(
 }
 
 pub async fn serve<I: Iterm + Clone + 'static>(app: App<I>) -> Result<()> {
-    let addr = format!("127.0.0.1:{}", app.cfg.server.port);
+    let addr = format!("{}:{}", app.cfg.server.bind, app.cfg.server.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("listening on http://{addr}");
     axum::serve(listener, router(app)).await?;

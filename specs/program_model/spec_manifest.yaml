@@ -1,0 +1,97 @@
+module: Orc
+package: orc_program_cases
+
+status:
+  workflow: project_onboarding
+  model_role: accepted_program_model
+  relation_to_current: none_until_ticket_workflow_starts
+  relation_to_desired_program_model: none_until_ticket_workflow_starts
+  updated: "2026-10-22"
+  onboarding:
+    status: baseline
+    tlc: "No error; 167,281 distinct states in 6s (Panes={p1,p2}, Actions={self_improvement})"
+    mutations_caught:
+      - "Poll announcing only already-classified panes (the 2026-10-22 first-poll defect) -> WaitingIsAnnounced"
+      - "Judge nudging without the user-quiet check -> UserPrecedence"
+    behavioral_validation: "test_graph graph orcContainer (Docker, fake iTerm backend)"
+
+# Per-program complexity and case budgets. These are advisory thresholds read
+# by analyze complexity (which warns with facts and never blocks) and by the
+# EXPERIMENTAL fuzzing surface (case generation, the adapter runner, the
+# mutation kill test). Defaults come from references/modular_fuzzing.md and
+# need no agreement before modeling; when you change one, record a one-line
+# rationale. Doctrine: SKILL.md "Complexity Budgets Are Advisory".
+budgets:
+  tlc_seconds: 120                          # hard external timeout per TLC run
+  max_distinct_states: 200000               # raised: two panes x one action is the smallest model that shows cross-pane interleaving; 167k states, 6s
+  max_state_space_bound: 1000000            # static declared-representation ceiling; see modular_fuzzing.md
+  max_internal_cases_per_component: 200     # spec-unit case cap per component
+  max_external_cases_per_action: 50         # Test Graph case cap per external action
+  kill_rate_floor: 0.8                      # minimum mutation kill rate (EXPERIMENTAL fuzzing surface; optional)
+  max_component_variables: 6                # component-size heuristic
+  max_component_actions: 8                  # component-size heuristic
+  max_symmetric_instances: 2                # component-size heuristic (EXPERIMENTAL fuzzing surface; optional)
+  source: defaults+override
+  rationale:
+    max_distinct_states: "Two panes are needed to see one pane's writes interleave with another's prompts; TLC finishes in 6s, far inside tlc_seconds."
+
+# Optional dead-weight audit (advisory): add a justification: table linking
+# every declared variable to what depends on it. Schema: one mapping per
+# variable with at least one NON-EMPTY list among invariants/effects/
+# kill_tests. Prose strings are not linkage -- a prose-only entry leaves the
+# variable flagged DEAD WEIGHT. Example:
+#   justification:
+#     orders:
+#       invariants: [SafetyInv]
+#       effects: [order_submitted]
+#       kill_tests: [test_order_cap]
+
+views:
+  internal:
+    module: Internal.tla
+    config: Internal.cfg
+    spec: InternalSpec
+    generates: spec_unit
+
+state:
+  OrcState:
+    fields:
+      up:          {type: "dict[PaneId, bool]", tla: up, code: "watcher registry membership"}
+      busy:        {type: "dict[PaneId, bool]", tla: busy, code: "PaneHistory.processing"}
+      recent:      {type: "dict[PaneId, bool]", tla: recent, code: "PaneHistory.user_recently_active"}
+      sess:        {type: "dict[PaneId, SessionState]", tla: sess, code: "SessionRecord.state"}
+      marker:      {type: "dict[PaneId, dict[ActionId, bool]]", tla: marker, code: "hooks::transcript_contains(satisfied_by)"}
+      signal:      {type: "dict[PaneId, bool]", tla: signal, code: "Signal::WorkCompleted"}
+      act:         {type: "dict[PaneId, dict[ActionId, ActionStatus]]", tla: act, code: "SessionRecord.actions"}
+      writes:      {type: "set[WriteSnapshot]", tla: writes, code: "store event 'write' / fake writes.jsonl"}
+      asking:      {type: "dict[PaneId, bool]", tla: asking, code: "screen matches watcher.waiting_patterns"}
+      classified:  {type: "dict[PaneId, bool]", tla: classified, code: "registry entry exists (not is_new)"}
+      waitingSeen: {type: "dict[PaneId, bool]", tla: waitingSeen, code: "PaneHistory.state == WaitingForUser"}
+      announced:   {type: "dict[PaneId, bool]", tla: announced, code: "contact 'waiting:<pane>' sent"}
+
+types:
+  PaneId: {python: str, source: Panes}
+  ActionId: {python: str, source: Actions}
+
+# Action -> code map. Bug attribution names these as Internal.<Action>.
+actions:
+  UserPrompt:    "src/watcher.rs Watcher::ingest (UserPromptSubmit) -> SessionRecord::note_prompt"
+  QuietPeriod:   "policy.user_quiet_secs elapsing (PaneHistory::user_recently_active)"
+  AgentAsks:     "agent puts a permission prompt on screen (environment)"
+  AgentCloseOut: "agent writes the action's marker to its transcript (environment)"
+  Stop:          "src/watcher.rs Watcher::ingest (Stop) -> note_stop, completion pattern -> Completed + WorkCompleted"
+  Poll:          "src/watcher.rs Watcher::poll_once -> Classifier::classify, should_announce -> Engine::attention"
+  Judge:         "src/invariants.rs Engine::handle -> judge -> act (safe_write | notify) -> SessionRecord::set_action"
+  PaneClosed:    "src/watcher.rs poll_once (pane gone) -> SessionState::Closed"
+  Relaunch:      "src/recovery.rs replay_relaunch_plan"
+
+invariants:
+  - InternalInvariant   # TypeOK, UserPrecedence, JudgedOnlyAfterCompletion, SatisfiedMeansMarker, ClosedMeansPaneGone, WaitingIsAnnounced
+
+finite_model:
+  Panes: {values: [p1, p2]}
+  Actions: {values: [self_improvement]}
+
+case_codegen:
+  style: explicit_transition_cases
+  generation_status: not_planned   # behavioral coverage is the orcContainer test graph

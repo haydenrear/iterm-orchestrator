@@ -130,6 +130,18 @@ Contact: `[contact] channels = ["command"]`, `command = ["orc-contact"]` routes 
 orc-contact skill (iMessage first, Telegram, Gmail, notification). The built-in channels
 `notification`, `imessage`, `mail` still work without it.
 
+## Testing
+
+| Layer | What | Run |
+|---|---|---|
+| Unit | classification, state machine, action judgement, MCP protocol, fake backend | `cargo test` |
+| Behaviour | `orcContainer` test graph: daemon in Docker with the fake iTerm backend; hooks in, session records, actions, user precedence, attention, MCP, pane closure out | `<test-graph skill>/scripts/run.py orcContainer` |
+| Model | `specs/program_model/Internal.tla`: UserPrecedence, WaitingIsAnnounced, SatisfiedMeansMarker, ClosedMeansPaneGone | `run_tlc.sh specs/program_model/Internal.tla specs/program_model/Internal.cfg` |
+
+`ORC_ITERM=fake ORC_FAKE_ITERM_DIR=<dir>` swaps iTerm2 for a directory: `sessions.json` scripts the
+panes, `writes.jsonl` records everything orc typed. Defects found so far, and what each test cannot
+see, are in `specs/results/attribution.yaml`.
+
 ## Layout
 
 ```

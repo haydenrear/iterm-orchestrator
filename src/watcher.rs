@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
-use crate::iterm::{inspect_tty, Iterm};
+use crate::iterm::Iterm;
 use crate::session::{pane_key, SessionState, Sessions};
 use crate::snapshot::{detect_provider, Classifier, PaneHistory, PaneState};
 use crate::state::Store;
@@ -35,6 +35,18 @@ pub enum Signal {
     UserPrompt { pane_id: String },
     /// Docker daemon check changed.
     DockerHealth { ok: bool, consecutive_failures: u32 },
+}
+
+/// Whether a poll's classification is announced as a `StateChanged` signal.
+pub fn should_announce(is_new: bool, before: PaneState, after: PaneState) -> bool {
+    if is_new {
+        matches!(
+            after,
+            PaneState::WaitingForUser | PaneState::Stalled | PaneState::LowEntropyLoop
+        )
+    } else {
+        before != after
+    }
 }
 
 pub type Registry = Arc<RwLock<HashMap<String, PaneHistory>>>;
@@ -151,7 +163,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 
             // Foreground process + cwd: cheap enough every poll for a handful of panes,
             // but cwd from hooks wins when present.
-            let info = inspect_tty(&s.tty).await;
+            let info = self.iterm.inspect(&s).await;
             entry.foreground = info.command.clone();
             if entry.cwd.is_none() || entry.last_hook_at.is_none() {
                 if let Some(c) = info.cwd {
@@ -195,7 +207,10 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 let _ = self.store.event("pane_opened", Some(&s.id), &s.name);
                 self.emit(Signal::PaneOpened(s.id.clone()));
             }
-            if before != after && !is_new {
+            // A new pane has no real previous state; it still announces any state that needs the
+            // user (waiting, stalled, looping), or a pane that was already waiting when orc started
+            // would never be reported.
+            if should_announce(is_new, before, after) {
                 let _ = self.store.event(
                     "state",
                     Some(&s.id),
@@ -378,5 +393,39 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_panes_announce_only_attention_states() {
+        assert!(should_announce(
+            true,
+            PaneState::Working,
+            PaneState::WaitingForUser
+        ));
+        assert!(!should_announce(
+            true,
+            PaneState::Working,
+            PaneState::IdleAgent
+        ));
+        assert!(!should_announce(
+            true,
+            PaneState::Working,
+            PaneState::Working
+        ));
+        assert!(should_announce(
+            false,
+            PaneState::Working,
+            PaneState::IdleAgent
+        ));
+        assert!(!should_announce(
+            false,
+            PaneState::IdleAgent,
+            PaneState::IdleAgent
+        ));
     }
 }

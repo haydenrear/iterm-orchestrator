@@ -45,6 +45,8 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Listen address. Loopback by default; `0.0.0.0` only inside a container.
+    pub bind: String,
     pub port: u16,
     pub token: String,
 }
@@ -195,6 +197,7 @@ impl Default for Config {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            bind: "127.0.0.1".into(),
             port: 47621,
             token: random_token(),
         }

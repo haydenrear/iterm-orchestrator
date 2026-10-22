@@ -1,0 +1,29 @@
+digraph "orcContainer" {
+  rankdir=LR;
+  node [shape=box,fontname="Courier"];
+  "orc.image.built" [label="orc.image.built\n(testbed, uv)"];
+  "orc.daemon.running" [label="orc.daemon.running\n(testbed, uv)"];
+  "orc.workspace.seeded" [label="orc.workspace.seeded\n(fixture, uv)"];
+  "orc.session.lifecycle" [label="orc.session.lifecycle\n(action, uv)"];
+  "orc.session.state-machine" [label="orc.session.state-machine\n(assertion, uv)"];
+  "orc.actions.on-completion" [label="orc.actions.on-completion\n(assertion, uv)"];
+  "orc.user.precedence" [label="orc.user.precedence\n(assertion, uv)"];
+  "orc.attention.waiting" [label="orc.attention.waiting\n(assertion, uv)"];
+  "orc.mcp.contract" [label="orc.mcp.contract\n(assertion, uv)"];
+  "orc.pane.closed" [label="orc.pane.closed\n(assertion, uv)"];
+  "orc.evidence" [label="orc.evidence\n(evidence, uv)"];
+  "orc.image.built" -> "orc.daemon.running";
+  "orc.daemon.running" -> "orc.workspace.seeded";
+  "orc.workspace.seeded" -> "orc.session.lifecycle";
+  "orc.session.lifecycle" -> "orc.session.state-machine";
+  "orc.session.lifecycle" -> "orc.actions.on-completion";
+  "orc.workspace.seeded" -> "orc.user.precedence";
+  "orc.workspace.seeded" -> "orc.attention.waiting";
+  "orc.session.lifecycle" -> "orc.mcp.contract";
+  "orc.actions.on-completion" -> "orc.pane.closed";
+  "orc.mcp.contract" -> "orc.pane.closed";
+  "orc.pane.closed" -> "orc.evidence";
+  "orc.session.state-machine" -> "orc.evidence";
+  "orc.user.precedence" -> "orc.evidence";
+  "orc.attention.waiting" -> "orc.evidence";
+}

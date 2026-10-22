@@ -23,7 +23,7 @@ use std::sync::Arc;
 use crate::brain::Brain;
 use crate::config::Config;
 use crate::contact::Contact;
-use crate::iterm::{AppleScriptIterm, Iterm};
+use crate::iterm::{Backend, Iterm};
 use crate::state::Store;
 use crate::watcher::Watcher;
 
@@ -470,7 +470,7 @@ async fn daemon(cfg: Config) -> Result<()> {
         .init();
     let cfg = Arc::new(cfg);
     let store = Store::open(&Config::db_path())?;
-    let iterm = AppleScriptIterm;
+    let iterm = Backend::from_env();
     let watcher = Watcher::new(cfg.clone(), iterm.clone(), store.clone())?;
     let contact = Contact::new(cfg.contact.clone(), store.clone());
     let brain = Brain::new(

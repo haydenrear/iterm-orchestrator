@@ -1,0 +1,4 @@
+target
+.git
+test_graph/build
+test_graph/.gradle

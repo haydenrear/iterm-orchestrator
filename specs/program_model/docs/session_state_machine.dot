@@ -1,0 +1,20 @@
+// Session state machine: SessionState::can_go (src/session.rs) == Core.CanGo.
+// Edge labels name the Internal.tla action that takes the edge.
+digraph session {
+  rankdir=LR; node [shape=box, style=rounded, fontname="Helvetica"]; edge [fontname="Helvetica", fontsize=10];
+  discovered -> active    [label="UserPrompt / tool hook / pane working"];
+  active     -> stopped   [label="Stop"];
+  stopped    -> completed [label="Stop(completes)"];
+  active     -> completed [label="completion on screen"];
+  stopped    -> active    [label="UserPrompt"];
+  completed  -> reviewing [label="Judge (nudged | notified)"];
+  stopped    -> reviewing [label="Judge"];
+  reviewing  -> reviewed  [label="all actions settled"];
+  completed  -> reviewed  [label="set_session_action"];
+  completed  -> active    [label="UserPrompt"];
+  reviewing  -> active    [label="UserPrompt (nudge received)"];
+  reviewed   -> active    [label="UserPrompt"];
+  reviewed   -> completed [label="completes again"];
+  closed     -> active    [label="Relaunch"];
+  { discovered active stopped completed reviewing reviewed } -> closed [label="PaneClosed", style=dashed, color=gray40];
+}
