@@ -316,7 +316,7 @@ mod tests {
 
 // ---- Fake backend: a directory standing in for iTerm2, for tests and containers -------------
 
-/// `ORC_ITERM=fake` with `ORC_FAKE_ITERM_DIR=<dir>`:
+/// `ITERM_ORCHESTRATOR_ITERM=fake` with `ITERM_ORCHESTRATOR_FAKE_ITERM_DIR=<dir>`:
 /// - `<dir>/sessions.json`: `[{id, name, tty, processing, at_prompt, cwd, command, screen}]`,
 ///   edited by the test to script panes;
 /// - `<dir>/writes.jsonl`: one `{id, text, at}` line per `write_text`;
@@ -434,7 +434,7 @@ impl Iterm for FakeIterm {
     }
 }
 
-/// The adapter the daemon runs: AppleScript by default, the fake directory when `ORC_ITERM=fake`.
+/// The adapter the daemon runs: AppleScript by default, the fake directory when `ITERM_ORCHESTRATOR_ITERM=fake`.
 #[derive(Debug, Clone)]
 pub enum Backend {
     AppleScript(AppleScriptIterm),
@@ -443,8 +443,8 @@ pub enum Backend {
 
 impl Backend {
     pub fn from_env() -> Self {
-        if std::env::var("ORC_ITERM").as_deref() == Ok("fake") {
-            let dir = std::env::var("ORC_FAKE_ITERM_DIR")
+        if std::env::var("ITERM_ORCHESTRATOR_ITERM").as_deref() == Ok("fake") {
+            let dir = std::env::var("ITERM_ORCHESTRATOR_FAKE_ITERM_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| crate::config::home_dir().join("fake-iterm"));
             let _ = std::fs::create_dir_all(&dir);

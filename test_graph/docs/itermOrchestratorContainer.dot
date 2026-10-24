@@ -1,0 +1,29 @@
+digraph "itermOrchestratorContainer" {
+  rankdir=LR;
+  node [shape=box,fontname="Courier"];
+  "iterm-orchestrator.image.built" [label="iterm-orchestrator.image.built\n(testbed, uv)"];
+  "iterm-orchestrator.daemon.running" [label="iterm-orchestrator.daemon.running\n(testbed, uv)"];
+  "iterm-orchestrator.workspace.seeded" [label="iterm-orchestrator.workspace.seeded\n(fixture, uv)"];
+  "iterm-orchestrator.session.lifecycle" [label="iterm-orchestrator.session.lifecycle\n(action, uv)"];
+  "iterm-orchestrator.session.state-machine" [label="iterm-orchestrator.session.state-machine\n(assertion, uv)"];
+  "iterm-orchestrator.actions.on-completion" [label="iterm-orchestrator.actions.on-completion\n(assertion, uv)"];
+  "iterm-orchestrator.user.precedence" [label="iterm-orchestrator.user.precedence\n(assertion, uv)"];
+  "iterm-orchestrator.attention.waiting" [label="iterm-orchestrator.attention.waiting\n(assertion, uv)"];
+  "iterm-orchestrator.mcp.contract" [label="iterm-orchestrator.mcp.contract\n(assertion, uv)"];
+  "iterm-orchestrator.pane.closed" [label="iterm-orchestrator.pane.closed\n(assertion, uv)"];
+  "iterm-orchestrator.evidence" [label="iterm-orchestrator.evidence\n(evidence, uv)"];
+  "iterm-orchestrator.image.built" -> "iterm-orchestrator.daemon.running";
+  "iterm-orchestrator.daemon.running" -> "iterm-orchestrator.workspace.seeded";
+  "iterm-orchestrator.workspace.seeded" -> "iterm-orchestrator.session.lifecycle";
+  "iterm-orchestrator.session.lifecycle" -> "iterm-orchestrator.session.state-machine";
+  "iterm-orchestrator.session.lifecycle" -> "iterm-orchestrator.actions.on-completion";
+  "iterm-orchestrator.workspace.seeded" -> "iterm-orchestrator.user.precedence";
+  "iterm-orchestrator.workspace.seeded" -> "iterm-orchestrator.attention.waiting";
+  "iterm-orchestrator.session.lifecycle" -> "iterm-orchestrator.mcp.contract";
+  "iterm-orchestrator.actions.on-completion" -> "iterm-orchestrator.pane.closed";
+  "iterm-orchestrator.mcp.contract" -> "iterm-orchestrator.pane.closed";
+  "iterm-orchestrator.pane.closed" -> "iterm-orchestrator.evidence";
+  "iterm-orchestrator.session.state-machine" -> "iterm-orchestrator.evidence";
+  "iterm-orchestrator.user.precedence" -> "iterm-orchestrator.evidence";
+  "iterm-orchestrator.attention.waiting" -> "iterm-orchestrator.evidence";
+}

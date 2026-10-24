@@ -208,7 +208,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 self.emit(Signal::PaneOpened(s.id.clone()));
             }
             // A new pane has no real previous state; it still announces any state that needs the
-            // user (waiting, stalled, looping), or a pane that was already waiting when orc started
+            // user (waiting, stalled, looping), or a pane that was already waiting when iterm-orchestrator started
             // would never be reported.
             if should_announce(is_new, before, after) {
                 let _ = self.store.event(

@@ -14,22 +14,22 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "support"))
-import orc_tg as t  # noqa: E402
+import iterm_orchestrator_tg as t  # noqa: E402
 from testgraphsdk import NodeResult, NodeSpec, node  # noqa: E402
 
-SPEC = (NodeSpec("orc.actions.on-completion").kind("assertion").depends_on("orc.session.lifecycle")
-        .tags("orc", "actions").timeout("60s"))
+SPEC = (NodeSpec("iterm-orchestrator.actions.on-completion").kind("assertion").depends_on("iterm-orchestrator.session.lifecycle")
+        .tags("iterm-orchestrator", "actions").timeout("60s"))
 
 FLAGGED = {"self_improvement", "tickets_opened", "bug_attribution"}
 
 
 @node(SPEC)
 def main(ctx):
-    tid = ctx.get("orc.session.lifecycle", "ticketSession")
-    did = ctx.get("orc.session.lifecycle", "doneSession")
+    tid = ctx.get("iterm-orchestrator.session.lifecycle", "ticketSession")
+    did = ctx.get("iterm-orchestrator.session.lifecycle", "doneSession")
     ticket = t.wait_until(lambda: FLAGGED <= set(t.session(tid)["actions"]) and t.session(tid), what="ticket actions")
     done = t.wait_until(lambda: {"self_improvement", "tickets_opened"} <= set(t.session(did)["actions"]) and t.session(did), what="done actions")
-    contacts = t.read_file("/orc/contacts.log")
+    contacts = t.read_file("/iterm-orchestrator/contacts.log")
     return t.finish(NodeResult, SPEC.id, {
         "ticket_actions_notified": all(ticket["actions"][a]["status"] == "notified" for a in FLAGGED),
         "ticket_state_reviewing": ticket["state"] == "reviewing",

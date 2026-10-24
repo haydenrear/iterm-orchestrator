@@ -1,7 +1,7 @@
-//! Configuration and the `~/.orc` home layout.
+//! Configuration and the `~/.iterm-orchestrator` home layout.
 //!
 //! ```text
-//! ~/.orc/
+//! ~/.iterm-orchestrator/
 //!   config.toml        daemon, watcher, policy, agent, contact, docker settings
 //!   CLAUDE.md          the orchestrator agent's standing instructions (also AGENTS.md for codex)
 //!   prompts/<name>.md  what gets typed into a pane, or handed to the agent, for each action
@@ -9,7 +9,7 @@
 //!   sessions/<id>.json one record per agent session (state machine, stops, actions, restarts)
 //!   memory.md          free-form memory the orchestrator agent reads and writes
 //!   restarts.jsonl     every docker / iTerm2 / mac restart the orchestrator performed
-//!   orc.sqlite         the event ledger
+//!   iterm-orchestrator.sqlite         the event ledger
 //!   agent/             persisted orchestrator agent session ids, mcp.json
 //!   logs/
 //! ```
@@ -19,12 +19,12 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub fn home_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("ORC_HOME") {
+    if let Ok(p) = std::env::var("ITERM_ORCHESTRATOR_HOME") {
         return PathBuf::from(p);
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".orc")
+        .join(".iterm-orchestrator")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,14 +80,14 @@ pub enum Intervention {
     Agent,
 }
 
-/// The orchestrator agent: a real Claude Code (or Codex) session with the orc MCP tools.
+/// The orchestrator agent: a real Claude Code (or Codex) session with the iterm-orchestrator MCP tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     /// `claude` or `codex`.
     pub provider: String,
     pub model: Option<String>,
-    /// Minutes between scheduled `orc agent --once` reviews run by the daemon. 0 disables.
+    /// Minutes between scheduled `iterm-orchestrator agent --once` reviews run by the daemon. 0 disables.
     pub every_mins: u64,
     /// Keep one persistent agent session across runs (memory of past decisions).
     pub persistent_session: bool,
@@ -129,7 +129,7 @@ pub struct DockerConfig {
     pub restarts_before_reboot: u32,
 }
 
-/// Prompt texts, loaded from `~/.orc/prompts/*.md` (defaults written on first run).
+/// Prompt texts, loaded from `~/.iterm-orchestrator/prompts/*.md` (defaults written on first run).
 #[derive(Debug, Clone, Default)]
 pub struct Prompts {
     pub by_name: std::collections::BTreeMap<String, String>,
@@ -141,7 +141,7 @@ impl Prompts {
     }
 }
 
-/// One state-machine action, from `~/.orc/actions/<name>.toml`.
+/// One state-machine action, from `~/.iterm-orchestrator/actions/<name>.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ActionSpec {
@@ -333,7 +333,7 @@ with the git-issue skill. Finish by listing every file written and every issue o
     ("bug_attribution", "Before closing: this is a tla-spec-dev repository and no bug attribution rows were written. Add CATCH rows \
 for every defect found this session (channel, area, pinned_by) and REACH/BLIND rows for anything that could not be checked, per \
 skills/spec-double-2/references/bug_attribution.md. Then continue the close-out.\n"),
-    ("scheduled_review", "Scheduled review. Use the orc tools: list the sessions and panes, read the transcript tail of any session \
+    ("scheduled_review", "Scheduled review. Use the iterm-orchestrator tools: list the sessions and panes, read the transcript tail of any session \
 that stopped or completed since your last review, and check each pending action on each session. For every action you judge \
 unsatisfied, either nudge the pane (if it is idle and the user is not typing there) or notify the user, then record the outcome \
 with set_session_action. Append anything worth remembering to memory. Reply with a short summary.\n"),
@@ -388,7 +388,7 @@ impl Config {
         home_dir().join("config.toml")
     }
     pub fn db_path() -> PathBuf {
-        home_dir().join("orc.sqlite")
+        home_dir().join("iterm-orchestrator.sqlite")
     }
     pub fn log_dir() -> PathBuf {
         home_dir().join("logs")
@@ -412,7 +412,7 @@ impl Config {
         home_dir().join("restarts.jsonl")
     }
 
-    /// Load the config, materialising the whole `~/.orc` layout with defaults when missing.
+    /// Load the config, materialising the whole `~/.iterm-orchestrator` layout with defaults when missing.
     pub fn load_or_init() -> Result<Self> {
         let path = Self::path();
         let mut cfg = if path.exists() {
@@ -486,7 +486,7 @@ impl Config {
         Ok(p)
     }
 
-    /// Actions from `~/.orc/actions/*.toml`; built-ins when the directory is empty or missing.
+    /// Actions from `~/.iterm-orchestrator/actions/*.toml`; built-ins when the directory is empty or missing.
     pub fn load_actions() -> Vec<ActionSpec> {
         let mut out = Vec::new();
         if let Ok(rd) = std::fs::read_dir(Self::actions_dir()) {

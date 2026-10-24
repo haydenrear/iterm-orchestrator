@@ -29,9 +29,9 @@ use crate::watcher::Watcher;
 
 #[derive(Parser)]
 #[command(
-    name = "orc",
+    name = "iterm-orchestrator",
     version,
-    about = "Orchestrator over every iTerm2 agent terminal (home: ~/.orc)"
+    about = "Orchestrator over every iTerm2 agent terminal (home: ~/.iterm-orchestrator)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,13 +44,13 @@ enum Cmd {
     Daemon,
     /// Start the daemon if it is not running (used by the Claude Code SessionStart hook).
     Ensure,
-    /// Materialise ~/.orc (config, prompts, actions, CLAUDE.md) without starting anything.
+    /// Materialise ~/.iterm-orchestrator (config, prompts, actions, CLAUDE.md) without starting anything.
     Init,
     /// Relay an agent hook payload from stdin to the daemon. Never fails the agent.
     Hook { provider: String },
-    /// Serve the orc MCP tools over stdio (used by the orchestrator agent).
+    /// Serve the iterm-orchestrator MCP tools over stdio (used by the orchestrator agent).
     Mcp,
-    /// Run the orchestrator agent: a Claude Code / Codex session over ~/.orc with the orc tools.
+    /// Run the orchestrator agent: a Claude Code / Codex session over ~/.iterm-orchestrator with the iterm-orchestrator tools.
     Agent {
         /// Headless one-shot run instead of an interactive session.
         #[arg(long)]
@@ -67,7 +67,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Session records from ~/.orc/sessions.
+    /// Session records from ~/.iterm-orchestrator/sessions.
     Sessions {
         /// Filter by state: discovered|active|stopped|completed|reviewing|reviewed|closed
         #[arg(long)]
@@ -90,7 +90,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Type a named prompt from ~/.orc/prompts/ into an idle pane.
+    /// Type a named prompt from ~/.iterm-orchestrator/prompts/ into an idle pane.
     Nudge { pane: String, prompt: String },
     /// Close a pane (records its last message first).
     Close { pane: String },
@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
     }
 }
 
-/// `orc hook <provider>`: stdin payload -> daemon. Exit 0 whatever happens; agents must not block.
+/// `iterm-orchestrator hook <provider>`: stdin payload -> daemon. Exit 0 whatever happens; agents must not block.
 async fn hook_relay(provider: &str) -> Result<()> {
     use tokio::io::AsyncReadExt;
     let mut payload = String::new();
@@ -180,7 +180,7 @@ async fn hook_relay(provider: &str) -> Result<()> {
         .build()?;
     let _ = http
         .post(format!("{}/hook/{provider}", cfg.base_url()))
-        .header("x-orc-token", &cfg.server.token)
+        .header("x-iterm-orchestrator-token", &cfg.server.token)
         .json(&body)
         .send()
         .await;
@@ -190,7 +190,7 @@ async fn hook_relay(provider: &str) -> Result<()> {
 async fn ensure(cfg: &Config) -> Result<()> {
     let c = client::Client::new(cfg);
     if c.get::<serde_json::Value>("/status").await.is_ok() {
-        println!("orc daemon running on {}", cfg.base_url());
+        println!("iterm-orchestrator daemon running on {}", cfg.base_url());
         return Ok(());
     }
     let plist = dirs::home_dir()
@@ -215,7 +215,7 @@ async fn ensure(cfg: &Config) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(Config::log_dir().join("orc.log"))?;
+        .open(Config::log_dir().join("iterm-orchestrator.log"))?;
     let err = log.try_clone()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
@@ -228,9 +228,9 @@ async fn ensure(cfg: &Config) -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.spawn().context("spawn orc daemon")?;
+    let child = cmd.spawn().context("spawn iterm-orchestrator daemon")?;
     println!(
-        "started orc daemon (pid {}) detached; logs in {}",
+        "started iterm-orchestrator daemon (pid {}) detached; logs in {}",
         child.id(),
         Config::log_dir().display()
     );

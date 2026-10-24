@@ -1,5 +1,5 @@
-//! The orchestrator agent: a Claude Code (or Codex) session run from `~/.orc` with the orc MCP
-//! tools. Interactive (`orc agent`) or one-shot (`orc agent --once --task ...`), the latter also
+//! The orchestrator agent: a Claude Code (or Codex) session run from `~/.iterm-orchestrator` with the iterm-orchestrator MCP
+//! tools. Interactive (`iterm-orchestrator agent`) or one-shot (`iterm-orchestrator agent --once --task ...`), the latter also
 //! spawned by the daemon on a schedule and by `mode = "agent"` actions.
 
 use anyhow::{anyhow, Context, Result};
@@ -10,10 +10,10 @@ use tokio::process::Command;
 
 use crate::config::{home_dir, Config};
 
-fn orc_bin() -> String {
+fn iterm_orchestrator_bin() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "orc".into())
+        .unwrap_or_else(|_| "iterm-orchestrator".into())
 }
 
 pub fn mcp_config_path() -> PathBuf {
@@ -23,7 +23,7 @@ pub fn mcp_config_path() -> PathBuf {
 pub fn write_mcp_config() -> Result<PathBuf> {
     let path = mcp_config_path();
     std::fs::create_dir_all(path.parent().unwrap())?;
-    let v = serde_json::json!({ "mcpServers": { "orc": { "command": orc_bin(), "args": ["mcp"], "env": { "ORC_HOME": home_dir() } } } });
+    let v = serde_json::json!({ "mcpServers": { "iterm-orchestrator": { "command": iterm_orchestrator_bin(), "args": ["mcp"], "env": { "ITERM_ORCHESTRATOR_HOME": home_dir() } } } });
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -110,7 +110,7 @@ pub fn build_command(
                     .arg("--output-format")
                     .arg("json")
                     .arg("--allowedTools")
-                    .arg("mcp__orc")
+                    .arg("mcp__iterm-orchestrator")
                     .arg("Read");
                 c.arg("--").arg(task.unwrap_or("Scheduled review."));
             }
@@ -125,9 +125,12 @@ pub fn build_command(
                 .arg("--cd")
                 .arg(&home)
                 .arg("-c")
-                .arg(format!("mcp_servers.orc.command={}", json_str(&orc_bin())))
+                .arg(format!(
+                    "mcp_servers.iterm-orchestrator.command={}",
+                    json_str(&iterm_orchestrator_bin())
+                ))
                 .arg("-c")
-                .arg("mcp_servers.orc.args=[\"mcp\"]");
+                .arg("mcp_servers.iterm-orchestrator.args=[\"mcp\"]");
             if let Some(m) = &cfg.agent.model {
                 c.arg("-m").arg(m);
             }
@@ -144,7 +147,7 @@ pub fn build_command(
     };
     cmd.env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env("ORC_HOME", &home);
+        .env("ITERM_ORCHESTRATOR_HOME", &home);
     Ok((cmd, save))
 }
 
@@ -269,7 +272,7 @@ mod tests {
     #[test]
     fn claude_once_command_has_mcp_and_task() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("ORC_HOME", dir.path());
+        std::env::set_var("ITERM_ORCHESTRATOR_HOME", dir.path());
         let cfg = Config::default();
         let (cmd, save) = build_command(&cfg, Some("hello"), true, true).unwrap();
         let args: Vec<String> = cmd

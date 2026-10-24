@@ -31,17 +31,17 @@ plugins {
 validationGraph {
     sourcesDir("sources")
 
-    // The orc daemon in a Linux container with the fake iTerm backend: hooks in, session
+    // The iterm-orchestrator daemon in a Linux container with the fake iTerm backend: hooks in, session
     // records, actions, user precedence, attention, MCP and pane closure out. Never touches
     // the host's iTerm2. Testbeds and fixtures are pulled transitively.
-    testGraph("orcContainer") {
-        node("sources/orc_session_state_machine.py")
-        node("sources/orc_actions_on_completion.py")
-        node("sources/orc_user_precedence.py")
-        node("sources/orc_attention_waiting.py")
-        node("sources/orc_mcp_contract.py")
-        node("sources/orc_pane_closed.py")
-        node("sources/orc_evidence.py")
+    testGraph("itermOrchestratorContainer") {
+        node("sources/iterm_orchestrator_session_state_machine.py")
+        node("sources/iterm_orchestrator_actions_on_completion.py")
+        node("sources/iterm_orchestrator_user_precedence.py")
+        node("sources/iterm_orchestrator_attention_waiting.py")
+        node("sources/iterm_orchestrator_mcp_contract.py")
+        node("sources/iterm_orchestrator_pane_closed.py")
+        node("sources/iterm_orchestrator_evidence.py")
     }
 }
 

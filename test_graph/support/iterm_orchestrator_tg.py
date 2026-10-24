@@ -1,5 +1,5 @@
-"""Shared helpers for the orc test graph. Every node talks to one container, `orc-tg`,
-running the orc daemon with the fake iTerm backend, so nothing touches the host's iTerm2."""
+"""Shared helpers for the iterm-orchestrator test graph. Every node talks to one container, `iterm-orchestrator-tg`,
+running the iterm-orchestrator daemon with the fake iTerm backend, so nothing touches the host's iTerm2."""
 from __future__ import annotations
 
 import json
@@ -9,10 +9,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-CONTAINER = "orc-tg"
-LABEL = "orc-test-graph=1"
-IMAGE = "orc-test:tg"
-TOKEN = "orc-test-token"
+CONTAINER = "iterm-orchestrator-tg"
+LABEL = "iterm-orchestrator-test-graph=1"
+IMAGE = "iterm-orchestrator-test:tg"
+TOKEN = "iterm-orchestrator-test-token"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -51,7 +51,7 @@ def _decode(raw: str):
 def api(method: str, path: str, body: dict | None = None, ok_statuses=(200,)):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base_url() + path, data=data, method=method,
-                                 headers={"content-type": "application/json", "x-orc-token": TOKEN})
+                                 headers={"content-type": "application/json", "x-iterm-orchestrator-token": TOKEN})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return _decode(r.read().decode())

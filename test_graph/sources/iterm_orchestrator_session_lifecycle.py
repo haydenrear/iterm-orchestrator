@@ -14,11 +14,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "support"))
-import orc_tg as t  # noqa: E402
+import iterm_orchestrator_tg as t  # noqa: E402
 from testgraphsdk import NodeResult, NodeSpec, node  # noqa: E402
 
-SPEC = (NodeSpec("orc.session.lifecycle").kind("action").depends_on("orc.workspace.seeded")
-        .tags("orc").timeout("60s").side_effects("net:local"))
+SPEC = (NodeSpec("iterm-orchestrator.session.lifecycle").kind("action").depends_on("iterm-orchestrator.workspace.seeded")
+        .tags("iterm-orchestrator").timeout("60s").side_effects("net:local"))
 
 RUNS = {
     "P-TICKET": ("sess-ticket-0001", "/work/tla-repo", [

@@ -1,5 +1,5 @@
-module: Orc
-package: orc_program_cases
+module: ItermOrchestrator
+package: iterm_orchestrator_program_cases
 
 status:
   workflow: project_onboarding
@@ -13,7 +13,7 @@ status:
     mutations_caught:
       - "Poll announcing only already-classified panes (the 2026-10-22 first-poll defect) -> WaitingIsAnnounced"
       - "Judge nudging without the user-quiet check -> UserPrecedence"
-    behavioral_validation: "test_graph graph orcContainer (Docker, fake iTerm backend)"
+    behavioral_validation: "test_graph graph itermOrchestratorContainer (Docker, fake iTerm backend)"
 
 # Per-program complexity and case budgets. These are advisory thresholds read
 # by analyze complexity (which warns with facts and never blocks) and by the
@@ -54,7 +54,7 @@ views:
     generates: spec_unit
 
 state:
-  OrcState:
+  ItermOrchestratorState:
     fields:
       up:          {type: "dict[PaneId, bool]", tla: up, code: "watcher registry membership"}
       busy:        {type: "dict[PaneId, bool]", tla: busy, code: "PaneHistory.processing"}
@@ -94,4 +94,4 @@ finite_model:
 
 case_codegen:
   style: explicit_transition_cases
-  generation_status: not_planned   # behavioral coverage is the orcContainer test graph
+  generation_status: not_planned   # behavioral coverage is the itermOrchestratorContainer test graph

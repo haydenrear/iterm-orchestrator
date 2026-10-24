@@ -10,7 +10,7 @@ use crate::iterm::{shell_quote, Iterm};
 use crate::snapshot::{PaneHistory, Provider};
 use crate::state::{RelaunchEntry, Store};
 
-/// Append a line to `~/.orc/restarts.jsonl`.
+/// Append a line to `~/.iterm-orchestrator/restarts.jsonl`.
 pub fn log_restart(target: &str, reason: &str, report: &[String]) {
     let line = serde_json::json!({ "at": chrono::Utc::now().to_rfc3339(), "target": target, "reason": reason, "report": report });
     if let Ok(mut f) = std::fs::OpenOptions::new()

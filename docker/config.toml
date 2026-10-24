@@ -2,7 +2,7 @@
 [server]
 bind = "0.0.0.0"
 port = 47621
-token = "orc-test-token"
+token = "iterm-orchestrator-test-token"
 
 [watcher]
 poll_secs = 1
@@ -19,7 +19,7 @@ every_mins = 0
 
 [contact]
 channels = ["command"]
-command = ["/bin/sh", "-c", "{ printf '%s\\t' \"$0\"; tr '\\n' ' '; echo; } >> /orc/contacts.log"]
+command = ["/bin/sh", "-c", "{ printf '%s\\t' \"$0\"; tr '\\n' ' '; echo; } >> /iterm-orchestrator/contacts.log"]
 cooldown_secs = 0
 
 [invariants]

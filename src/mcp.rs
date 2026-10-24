@@ -1,4 +1,4 @@
-//! `orc mcp`: a stdio MCP server exposing the orchestrator to the orchestrator agent (and to
+//! `iterm-orchestrator mcp`: a stdio MCP server exposing the orchestrator to the orchestrator agent (and to
 //! any Claude Code session that loads it). Newline-delimited JSON-RPC; every tool is a thin
 //! call to the daemon's HTTP API.
 
@@ -16,21 +16,21 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({ "name": "list_panes", "description": "Every iTerm2 pane: id, name, provider, state, cwd, last change.", "inputSchema": s(json!({}), vec![]) }),
         json!({ "name": "read_screen", "description": "Current screen text of a pane (id prefix, 1-based index, or name fragment).", "inputSchema": s(json!({ "pane": { "type": "string" }, "lines": { "type": "integer", "default": 60 } }), vec!["pane"]) }),
-        json!({ "name": "list_sessions", "description": "Agent session records from ~/.orc/sessions: state machine, stops, pending actions.", "inputSchema": s(json!({ "state": { "type": "string", "description": "Filter: discovered|active|stopped|completed|reviewing|reviewed|closed" } }), vec![]) }),
+        json!({ "name": "list_sessions", "description": "Agent session records from ~/.iterm-orchestrator/sessions: state machine, stops, pending actions.", "inputSchema": s(json!({ "state": { "type": "string", "description": "Filter: discovered|active|stopped|completed|reviewing|reviewed|closed" } }), vec![]) }),
         json!({ "name": "get_session", "description": "One session record in full (history, actions, restarts).", "inputSchema": s(json!({ "id": { "type": "string" } }), vec!["id"]) }),
         json!({ "name": "read_transcript", "description": "Tail of a session's conversation history (assistant and user turns).", "inputSchema": s(json!({ "session": { "type": "string", "description": "session id, or pane reference" }, "turns": { "type": "integer", "default": 20 } }), vec!["session"]) }),
         json!({ "name": "set_session_action", "description": "Record the outcome of an action on a session: pending|satisfied|nudged|notified|agent|done|skipped.", "inputSchema": s(json!({ "session": { "type": "string" }, "action": { "type": "string" }, "status": { "type": "string" }, "detail": { "type": "string" } }), vec!["session", "action", "status"]) }),
         json!({ "name": "send_to_pane", "description": "Type text (plus Enter) into a pane. Refused when the agent is busy or the user was just typing, unless force.", "inputSchema": s(json!({ "pane": { "type": "string" }, "text": { "type": "string" }, "force": { "type": "boolean", "default": false } }), vec!["pane", "text"]) }),
-        json!({ "name": "nudge", "description": "Type a named prompt from ~/.orc/prompts/ into an idle pane.", "inputSchema": s(json!({ "pane": { "type": "string" }, "prompt": { "type": "string" } }), vec!["pane", "prompt"]) }),
+        json!({ "name": "nudge", "description": "Type a named prompt from ~/.iterm-orchestrator/prompts/ into an idle pane.", "inputSchema": s(json!({ "pane": { "type": "string" }, "prompt": { "type": "string" } }), vec!["pane", "prompt"]) }),
         json!({ "name": "notify", "description": "Reach the user through the configured contact channels.", "inputSchema": s(json!({ "subject": { "type": "string" }, "body": { "type": "string" } }), vec!["subject", "body"]) }),
         json!({ "name": "remind", "description": "Leave a reminder: fires after `in` (e.g. 30m) or when `when` holds (pane-idle:<pane>, session-complete:<pane>, pane-closed:<pane>, all-idle, docker-up).", "inputSchema": s(json!({ "text": { "type": "string" }, "in": { "type": "string" }, "when": { "type": "string" } }), vec!["text"]) }),
         json!({ "name": "close_pane", "description": "Close a finished pane (compaction). Its last message is kept in the ledger.", "inputSchema": s(json!({ "pane": { "type": "string" } }), vec!["pane"]) }),
         json!({ "name": "recover", "description": "docker: restart Docker Desktop. iterm / mac: save a relaunch plan and restart (needs yes).", "inputSchema": s(json!({ "target": { "type": "string" }, "yes": { "type": "boolean", "default": false } }), vec!["target"]) }),
         json!({ "name": "recent_events", "description": "The orchestrator ledger, newest first.", "inputSchema": s(json!({ "limit": { "type": "integer", "default": 40 } }), vec![]) }),
-        json!({ "name": "read_memory", "description": "Read ~/.orc/memory.md.", "inputSchema": s(json!({}), vec![]) }),
-        json!({ "name": "write_memory", "description": "Append to (or replace) ~/.orc/memory.md.", "inputSchema": s(json!({ "content": { "type": "string" }, "replace": { "type": "boolean", "default": false } }), vec!["content"]) }),
-        json!({ "name": "read_prompt", "description": "Read a prompt from ~/.orc/prompts/ by name.", "inputSchema": s(json!({ "name": { "type": "string" } }), vec!["name"]) }),
-        json!({ "name": "list_actions", "description": "The configured state-machine actions from ~/.orc/actions/.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "read_memory", "description": "Read ~/.iterm-orchestrator/memory.md.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "write_memory", "description": "Append to (or replace) ~/.iterm-orchestrator/memory.md.", "inputSchema": s(json!({ "content": { "type": "string" }, "replace": { "type": "boolean", "default": false } }), vec!["content"]) }),
+        json!({ "name": "read_prompt", "description": "Read a prompt from ~/.iterm-orchestrator/prompts/ by name.", "inputSchema": s(json!({ "name": { "type": "string" } }), vec!["name"]) }),
+        json!({ "name": "list_actions", "description": "The configured state-machine actions from ~/.iterm-orchestrator/actions/.", "inputSchema": s(json!({}), vec![]) }),
     ]
 }
 
@@ -190,7 +190,7 @@ pub fn handle_request(method: &str, params: &Value) -> Option<Value> {
         "initialize" => Some(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "orc", "version": env!("CARGO_PKG_VERSION") }
+            "serverInfo": { "name": "iterm-orchestrator", "version": env!("CARGO_PKG_VERSION") }
         })),
         "ping" => Some(json!({})),
         "tools/list" => Some(json!({ "tools": tool_definitions() })),

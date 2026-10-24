@@ -5,25 +5,25 @@
 # [tool.uv.sources]
 # testgraphsdk = { path = "../sdk/python", editable = true }
 # ///
-"""Assertion: `orc mcp` speaks MCP over stdio and its tools reach the live daemon state."""
+"""Assertion: `iterm-orchestrator mcp` speaks MCP over stdio and its tools reach the live daemon state."""
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "support"))
-import orc_tg as t  # noqa: E402
+import iterm_orchestrator_tg as t  # noqa: E402
 from testgraphsdk import NodeResult, NodeSpec, node  # noqa: E402
 
 import json  # noqa: E402
 
-SPEC = (NodeSpec("orc.mcp.contract").kind("assertion").depends_on("orc.session.lifecycle")
-        .tags("orc", "mcp").timeout("30s"))
+SPEC = (NodeSpec("iterm-orchestrator.mcp.contract").kind("assertion").depends_on("iterm-orchestrator.session.lifecycle")
+        .tags("iterm-orchestrator", "mcp").timeout("30s"))
 
 
 @node(SPEC)
 def main(ctx):
-    sid = ctx.get("orc.session.lifecycle", "ticketSession")
+    sid = ctx.get("iterm-orchestrator.session.lifecycle", "ticketSession")
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -32,13 +32,13 @@ def main(ctx):
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_transcript", "arguments": {"session": sid, "turns": 1}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}},
     ]
-    out = t.dexec("orc mcp", input="".join(json.dumps(r) + "\n" for r in reqs))
+    out = t.dexec("iterm-orchestrator mcp", input="".join(json.dumps(r) + "\n" for r in reqs))
     by_id = {m["id"]: m for m in map(json.loads, out.splitlines()) if "id" in m}
     tools = {x["name"] for x in by_id[2]["result"]["tools"]}
     session_text = by_id[3]["result"]["content"][0]["text"]
     transcript_text = by_id[4]["result"]["content"][0]["text"]
     return t.finish(NodeResult, SPEC.id, {
-        "initialize_names_orc": by_id[1]["result"]["serverInfo"]["name"] == "orc",
+        "initialize_names_server": by_id[1]["result"]["serverInfo"]["name"] == "iterm-orchestrator",
         "no_reply_to_notification": len(by_id) == 5,
         "core_tools_listed": {"list_sessions", "get_session", "read_transcript", "nudge", "set_session_action", "write_memory"} <= tools,
         "get_session_reads_daemon": sid in session_text and not by_id[3]["result"]["isError"],

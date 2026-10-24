@@ -1,4 +1,4 @@
-//! The `orc` CLI side: thin HTTP client for the daemon.
+//! The `iterm-orchestrator` CLI side: thin HTTP client for the daemon.
 
 use anyhow::{anyhow, Context, Result};
 use serde::de::DeserializeOwned;
@@ -34,12 +34,12 @@ impl Client {
         let resp = self
             .http
             .get(format!("{}{}", self.base, path))
-            .header("x-orc-token", &self.token)
+            .header("x-iterm-orchestrator-token", &self.token)
             .send()
             .await
             .with_context(|| {
                 format!(
-                    "is the daemon running? (orc daemon, or orc install --load) — {}",
+                    "is the daemon running? (iterm-orchestrator daemon, or iterm-orchestrator install --load) — {}",
                     self.base
                 )
             })?;
@@ -54,13 +54,13 @@ impl Client {
         let resp = self
             .http
             .post(format!("{}{}", self.base, path))
-            .header("x-orc-token", &self.token)
+            .header("x-iterm-orchestrator-token", &self.token)
             .json(body)
             .send()
             .await
             .with_context(|| {
                 format!(
-                    "is the daemon running? (orc daemon, or orc install --load) — {}",
+                    "is the daemon running? (iterm-orchestrator daemon, or iterm-orchestrator install --load) — {}",
                     self.base
                 )
             })?;
@@ -71,7 +71,7 @@ impl Client {
         let resp = self
             .http
             .delete(format!("{}{}", self.base, path))
-            .header("x-orc-token", &self.token)
+            .header("x-iterm-orchestrator-token", &self.token)
             .send()
             .await?;
         Ok(Self::check(resp).await?.json().await?)

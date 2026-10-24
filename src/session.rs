@@ -1,4 +1,4 @@
-//! Per-session state machine, persisted as `~/.orc/sessions/<id>.json`.
+//! Per-session state machine, persisted as `~/.iterm-orchestrator/sessions/<id>.json`.
 //!
 //! ```text
 //! discovered -> active -> stopped -> completed -> reviewing -> reviewed -> closed

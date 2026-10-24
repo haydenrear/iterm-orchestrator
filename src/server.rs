@@ -1,4 +1,4 @@
-//! Loopback HTTP API. Agent hooks post here; the `orc` CLI talks to it.
+//! Loopback HTTP API. Agent hooks post here; the `iterm-orchestrator` CLI talks to it.
 
 use anyhow::Result;
 use axum::{
@@ -41,7 +41,7 @@ fn internal<E: std::fmt::Display>(e: E) -> Err {
 
 fn check_token(cfg: &Config, headers: &HeaderMap) -> Result<(), Err> {
     let ok = headers
-        .get("x-orc-token")
+        .get("x-iterm-orchestrator-token")
         .or_else(|| headers.get("x-orca-agent-hook-token"))
         .and_then(|v| v.to_str().ok())
         .map(|t| t == cfg.server.token)
@@ -100,7 +100,7 @@ pub struct SendReq {
 #[derive(Deserialize)]
 pub struct NudgeReq {
     pub pane: String,
-    /// Prompt name under ~/.orc/prompts/ (also accepts the old `invariant` field).
+    /// Prompt name under ~/.iterm-orchestrator/prompts/ (also accepts the old `invariant` field).
     #[serde(alias = "invariant")]
     pub prompt: String,
 }
@@ -293,7 +293,7 @@ async fn nudge<I: Iterm + Clone + 'static>(
         .get(&req.prompt)
         .ok_or_else(|| {
             bad(format!(
-                "no prompt named {:?} in ~/.orc/prompts",
+                "no prompt named {:?} in ~/.iterm-orchestrator/prompts",
                 req.prompt
             ))
         })?

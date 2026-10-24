@@ -6,7 +6,7 @@ description = "Orchestrator over multi-agent iTerm2 terminals: watches every pan
 license = "MIT"
 
 [[bin]]
-name = "orc"
+name = "iterm-orchestrator"
 path = "src/main.rs"
 
 [dependencies]

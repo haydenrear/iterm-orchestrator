@@ -1,5 +1,5 @@
-# ~/.orc/config.toml — every key optional; defaults shown. Prompts live in ~/.orc/prompts/,
-# actions in ~/.orc/actions/, the agent's instructions in ~/.orc/CLAUDE.md.
+# ~/.iterm-orchestrator/config.toml — every key optional; defaults shown. Prompts live in ~/.iterm-orchestrator/prompts/,
+# actions in ~/.iterm-orchestrator/actions/, the agent's instructions in ~/.iterm-orchestrator/CLAUDE.md.
 
 [server]
 port = 47621
@@ -21,17 +21,17 @@ compact_after_secs = 1800
 [agent]
 provider = "claude"          # or "codex"
 # model = "claude-opus-5-5"
-every_mins = 30              # scheduled `orc agent --once` with prompts/scheduled_review.md; 0 disables
+every_mins = 30              # scheduled `iterm-orchestrator agent --once` with prompts/scheduled_review.md; 0 disables
 persistent_session = true
 timeout_secs = 600
 
-[brain]                      # `orc ask`: quick snapshot answers, no tools
+[brain]                      # `iterm-orchestrator ask`: quick snapshot answers, no tools
 command = ["claude", "-p", "--output-format", "json", "--tools", ""]
 timeout_secs = 180
 
 [contact]
 channels = ["command"]       # notification | imessage | mail | command
-command = ["orc-contact"]    # the orc-contact skill; subject appended, body on stdin
+command = ["iterm-orchestrator-contact"]    # the iterm-orchestrator-contact skill; subject appended, body on stdin
 cooldown_secs = 900
 
 [invariants]

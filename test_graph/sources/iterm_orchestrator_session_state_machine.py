@@ -5,26 +5,26 @@
 # [tool.uv.sources]
 # testgraphsdk = { path = "../sdk/python", editable = true }
 # ///
-"""Assertion: the session record in ~/.orc/sessions is the state machine the hooks describe."""
+"""Assertion: the session record in ~/.iterm-orchestrator/sessions is the state machine the hooks describe."""
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "support"))
-import orc_tg as t  # noqa: E402
+import iterm_orchestrator_tg as t  # noqa: E402
 from testgraphsdk import NodeResult, NodeSpec, node  # noqa: E402
 
-SPEC = (NodeSpec("orc.session.state-machine").kind("assertion").depends_on("orc.session.lifecycle")
-        .tags("orc", "sessions").timeout("30s"))
+SPEC = (NodeSpec("iterm-orchestrator.session.state-machine").kind("assertion").depends_on("iterm-orchestrator.session.lifecycle")
+        .tags("iterm-orchestrator", "sessions").timeout("30s"))
 
 
 @node(SPEC)
 def main(ctx):
-    sid = ctx.get("orc.session.lifecycle", "ticketSession")
+    sid = ctx.get("iterm-orchestrator.session.lifecycle", "ticketSession")
     r = t.session(sid)
     path = [(h["from"], h["to"]) for h in r["history"]]
-    files = t.dexec("ls /orc/sessions")
+    files = t.dexec("ls /iterm-orchestrator/sessions")
     return t.finish(NodeResult, SPEC.id, {
         "bound_to_pane": r["pane_id"] == "P-TICKET",
         "one_prompt": r["user_prompts"] == 1,

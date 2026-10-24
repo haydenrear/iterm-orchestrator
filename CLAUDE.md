@@ -1,6 +1,6 @@
 # iterm-orchestrator
 
-Rust `orc` daemon/CLI. Read `README.md` for the product; this file is how to change it safely.
+Rust `iterm-orchestrator` daemon/CLI. Read `README.md` for the product; this file is how to change it safely.
 
 ## Before changing behaviour
 
@@ -14,9 +14,9 @@ Rust `orc` daemon/CLI. Read `README.md` for the product; this file is how to cha
 ## Validating
 
 - `cargo test` for pure logic.
-- Behaviour: the `orcContainer` test graph runs the daemon in Docker with the fake iTerm backend
-  (`ORC_ITERM=fake`), so it never touches your iTerm2:
-  `~/.skill-manager/plugins/tla-spec-dev/skills/test-graph/scripts/run.py orcContainer`
+- Behaviour: the `itermOrchestratorContainer` test graph runs the daemon in Docker with the fake iTerm backend
+  (`ITERM_ORCHESTRATOR_ITERM=fake`), so it never touches your iTerm2:
+  `~/.skill-manager/plugins/tla-spec-dev/skills/test-graph/scripts/run.py itermOrchestratorContainer`
   On a red node read `test_graph/build/validation-reports/<run>/report.md` and resume with
   `--resume-from-build <dir> --resume-from-node <id>` before rerunning the whole graph.
 

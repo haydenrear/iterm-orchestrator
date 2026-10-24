@@ -1,12 +1,12 @@
 ------------------------------- MODULE Core -------------------------------
-\* Shared domain for the orc program model: iTerm2 panes running agent sessions,
-\* the per-session state machine kept in ~/.orc/sessions, and the actions
+\* Shared domain for the iterm-orchestrator program model: iTerm2 panes running agent sessions,
+\* the per-session state machine kept in ~/.iterm-orchestrator/sessions, and the actions
 \* (self_improvement, tickets_opened, bug_attribution, ...) judged on completion.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
   Panes,        \* iTerm2 panes; one agent session per pane in this model
-  Actions       \* configured ~/.orc/actions/*.toml
+  Actions       \* configured ~/.iterm-orchestrator/actions/*.toml
 
 \* src/session.rs SessionState
 SessionStates == {"discovered", "active", "stopped", "completed", "reviewing", "reviewed", "closed"}

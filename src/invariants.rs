@@ -1,7 +1,7 @@
-//! The action engine. Actions come from `~/.orc/actions/*.toml`; each names a trigger, the
+//! The action engine. Actions come from `~/.iterm-orchestrator/actions/*.toml`; each names a trigger, the
 //! transcript markers that satisfy it, and how to act (notify, nudge the pane with a prompt
-//! from `~/.orc/prompts/`, or hand it to the orchestrator agent). Compaction and docker health
-//! are built in. Every outcome lands on the session record in `~/.orc/sessions/`.
+//! from `~/.iterm-orchestrator/prompts/`, or hand it to the orchestrator agent). Compaction and docker health
+//! are built in. Every outcome lands on the session record in `~/.iterm-orchestrator/sessions/`.
 
 use chrono::{Duration, Utc};
 use std::sync::Arc;
@@ -234,7 +234,7 @@ Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or noti
             .store
             .event(&format!("action:{}", a.name), Some(&pane.id), &detail);
         let body = format!(
-            "{summary}\n{detail}\n\nRun: orc nudge {} {}",
+            "{summary}\n{detail}\n\nRun: iterm-orchestrator nudge {} {}",
             &pane.id[..8.min(pane.id.len())],
             a.prompt
         );
@@ -314,7 +314,7 @@ Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or noti
                         &format!("compact:{}", p.id),
                         "Finished session is idle",
                         &format!(
-                            "{} has been idle since completion. Close it with: orc close {}",
+                            "{} has been idle since completion. Close it with: iterm-orchestrator close {}",
                             p.name,
                             &p.id[..8]
                         ),
@@ -338,7 +338,7 @@ Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or noti
         if self.docker_restarts >= cfg.restarts_before_reboot {
             let _ = self
                 .contact
-                .notify("docker:reboot", "Docker is frozen and restarts failed", "Docker Desktop did not recover after restarting it. Recommend: orc recover mac --yes (saves a relaunch plan and restarts the Mac).")
+                .notify("docker:reboot", "Docker is frozen and restarts failed", "Docker Desktop did not recover after restarting it. Recommend: iterm-orchestrator recover mac --yes (saves a relaunch plan and restarts the Mac).")
                 .await;
             return;
         }
@@ -353,7 +353,11 @@ Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or noti
             .await;
         match crate::recovery::restart_docker(cfg.timeout_secs).await {
             Ok(()) => {
-                crate::recovery::log_restart("docker", "frozen; restarted by orc", &[]);
+                crate::recovery::log_restart(
+                    "docker",
+                    "frozen; restarted by iterm-orchestrator",
+                    &[],
+                );
                 let _ = self.watcher.store.event("docker_restarted", None, "ok");
                 let _ = self
                     .contact
@@ -374,7 +378,7 @@ Decide whether it really is unsatisfied and act: nudge with prompt `{}`, or noti
     }
 }
 
-/// Human-readable open findings for context packs and `orc status`.
+/// Human-readable open findings for context packs and `iterm-orchestrator status`.
 pub fn describe_panes(panes: &[PaneHistory]) -> Vec<String> {
     panes
         .iter()

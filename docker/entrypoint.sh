@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
-mkdir -p "$ORC_HOME" "$ORC_FAKE_ITERM_DIR"
-[ -f "$ORC_HOME/config.toml" ] || cp /seed/config.toml "$ORC_HOME/config.toml"
-[ -f "$ORC_FAKE_ITERM_DIR/sessions.json" ] || echo '[]' > "$ORC_FAKE_ITERM_DIR/sessions.json"
-orc init >/dev/null
-exec orc daemon
+mkdir -p "$ITERM_ORCHESTRATOR_HOME" "$ITERM_ORCHESTRATOR_FAKE_ITERM_DIR"
+[ -f "$ITERM_ORCHESTRATOR_HOME/config.toml" ] || cp /seed/config.toml "$ITERM_ORCHESTRATOR_HOME/config.toml"
+[ -f "$ITERM_ORCHESTRATOR_FAKE_ITERM_DIR/sessions.json" ] || echo '[]' > "$ITERM_ORCHESTRATOR_FAKE_ITERM_DIR/sessions.json"
+iterm-orchestrator init >/dev/null
+exec iterm-orchestrator daemon

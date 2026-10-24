@@ -1,5 +1,5 @@
 ----------------------------- MODULE Internal -----------------------------
-\* INTERNAL VIEW of the orc daemon: watcher (src/watcher.rs), session book
+\* INTERNAL VIEW of the iterm-orchestrator daemon: watcher (src/watcher.rs), session book
 \* (src/session.rs), action engine (src/invariants.rs) and the safe_write guard.
 \*
 \* What is abstracted: time is two booleans per pane (busy = agent processing,
@@ -16,7 +16,7 @@ VARIABLES
   marker,      \* [Panes -> [Actions -> BOOLEAN]]  transcript shows the action done
   signal,      \* [Panes -> BOOLEAN]  WorkCompleted emitted and not yet judged
   act,         \* [Panes -> [Actions -> ActionStatuses]]
-  writes,      \* set of [pane, busy, recent] snapshots at each orc write
+  writes,      \* set of [pane, busy, recent] snapshots at each iterm-orchestrator write
   asking,      \* [Panes -> BOOLEAN]  a question is on screen
   classified,  \* [Panes -> BOOLEAN]  the watcher has polled this pane at least once
   waitingSeen, \* [Panes -> BOOLEAN]  watcher classified the pane waiting_for_user
@@ -94,7 +94,7 @@ Stop(p, completes) ==
 \* @controllability unit_direct
 \* Watcher::poll_once classifies the pane and, via should_announce, contacts the
 \* user when it is waiting -- including on the first poll of a pane (the fix for
-\* the defect the orcContainer graph caught on 2026-10-22).
+\* the defect the itermOrchestratorContainer graph caught on 2026-10-22).
 Poll(p) ==
   /\ up[p]
   /\ classified' = [classified EXCEPT ![p] = TRUE]
@@ -162,7 +162,7 @@ TypeOK ==
   /\ act \in [Panes -> [Actions -> ActionStatuses]]
 
 \* @invariant UserPrecedence
-\* orc never typed into a busy pane or one the user touched recently.
+\* iterm-orchestrator never typed into a busy pane or one the user touched recently.
 UserPrecedence == \A w \in writes : ~w.busy /\ ~w.recent
 
 \* @invariant JudgedOnlyAfterCompletion
