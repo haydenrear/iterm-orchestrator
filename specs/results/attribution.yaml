@@ -166,6 +166,27 @@ catch:
     pinned_by: []
     skill_change: none
 
+  - id: ITO-DF-16
+    summary: "Shipped prompts and the agent's CLAUDE.md/AGENTS.md were written only when missing, so the live agent kept the first-install versions (hourly schedule, no disk/PR/wiki guidance) and tonight's daily run would have used the stale daily_rundown and project_review prompts."
+    anchor: UNMODELED/workspace-init
+    channel: operator-running-own-instrument
+    channel_note: "diffing ~/.iterm-orchestrator/CLAUDE.md against templates/orchestrator.md while adding the self-repair section"
+    area: "Config::ensure_dirs writes DEFAULT_PROMPTS and orchestrator.md with `if !p.exists()`"
+    fixed_by: "config::sync_shipped records the last shipped text under .shipped/: unedited files follow the shipped version, edited ones are kept with <file>.new beside them (reported by doctor), pre-record files are backed up and replaced"
+    pinned_by:
+      - "src/config.rs tests::shipped_files_update_unless_edited"
+    skill_change: none
+
+  - id: ITO-DF-17
+    summary: "doctor reported the agent folder untrusted after the user accepted the prompt: current Claude Code no longer sets projects[dir].hasTrustDialogAccepted in ~/.claude.json."
+    anchor: UNMODELED/doctor
+    channel: operator-running-own-instrument
+    channel_note: "hidden-terminal probe in ~/.iterm-orchestrator started and replied with no prompt while doctor still printed FAIL"
+    area: "main::doctor trust check"
+    fixed_by: "also counts an interactive (entrypoint cli) transcript in the folder as proof of trust"
+    pinned_by: []
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:

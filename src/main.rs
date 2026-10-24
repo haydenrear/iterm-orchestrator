@@ -904,6 +904,27 @@ async fn doctor(cfg: &Config) -> Result<()> {
             " (run `iterm-orchestrator attach` once and accept the prompt; hidden Remote Control sessions cannot)"
         }
     );
+    let pending: Vec<String> = [config::home_dir(), config::Config::prompts_dir()]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".md.new"))
+        .map(|p| p.display().to_string())
+        .collect();
+    println!(
+        "{} shipped prompts current{}",
+        ok(pending.is_empty()),
+        if pending.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (edited locally; merge the new version: {})",
+                pending.join(", ")
+            )
+        }
+    );
     println!(
         "     agent: provider {} model {} mode {} permission-mode {} effort {}; {} runs/day max",
         cfg.agent.provider,
@@ -1080,7 +1101,11 @@ fn interactive_transcript_exists(dir: &std::path::Path) -> bool {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .any(|e| {
             std::fs::read_to_string(e.path())
-                .map(|t| t.lines().take(50).any(|l| l.contains(r#""entrypoint":"cli""#)))
+                .map(|t| {
+                    t.lines()
+                        .take(50)
+                        .any(|l| l.contains(r#""entrypoint":"cli""#))
+                })
                 .unwrap_or(false)
         })
 }

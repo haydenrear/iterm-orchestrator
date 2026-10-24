@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn home_dir() -> PathBuf {
     if let Ok(p) = std::env::var("ITERM_ORCHESTRATOR_HOME") {
@@ -501,6 +501,55 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
+/// Keep a file the daemon ships (a prompt, the agent's CLAUDE.md) current. The last shipped text
+/// is recorded under `.shipped/`: a file still equal to it is updated in place; one edited since
+/// (by the user or the agent) is kept and the new version written beside it as `<file>.new`. A
+/// file with no record predates this scheme: it is backed up to `<file>.bak-<time>` and replaced.
+pub fn sync_shipped(path: &Path, text: &str) -> Result<()> {
+    sync_shipped_in(path, text, &home_dir().join(".shipped"))
+}
+
+fn sync_shipped_in(path: &Path, text: &str, records: &Path) -> Result<()> {
+    std::fs::create_dir_all(records)?;
+    let key = path
+        .strip_prefix(home_dir())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('/', "__");
+    let record = records.join(key);
+    let stale_new = path.with_extension("md.new");
+    match std::fs::read_to_string(path) {
+        Err(_) => std::fs::write(path, text)?,
+        Ok(live) if live == text => {
+            let _ = std::fs::remove_file(&stale_new);
+        }
+        Ok(live) => match std::fs::read_to_string(&record) {
+            Ok(prev) if prev == text => {}
+            Ok(prev) if prev == live => std::fs::write(path, text)?,
+            Ok(_) => {
+                std::fs::write(&stale_new, text)?;
+                tracing::warn!(
+                    "{} was edited; new shipped version at {}",
+                    path.display(),
+                    stale_new.display()
+                );
+            }
+            Err(_) => {
+                let bak = format!(
+                    "{}.bak-{}",
+                    path.display(),
+                    chrono::Local::now().format("%Y%m%d%H%M")
+                );
+                std::fs::write(&bak, &live)?;
+                std::fs::write(path, text)?;
+                tracing::info!("replaced pre-record {} (old copy at {bak})", path.display());
+            }
+        },
+    }
+    std::fs::write(&record, text)?;
+    Ok(())
+}
+
 /// The built-in session actions. Every one is judged by the orchestrator agent (`mode = "agent"`):
 /// the daemon only records that the trigger fired, with a marker hint, and queues it on the agenda.
 pub fn builtin_actions() -> Vec<ActionSpec> {
@@ -618,10 +667,7 @@ impl Config {
             std::fs::create_dir_all(&d)?;
         }
         for (name, text) in DEFAULT_PROMPTS {
-            let p = Self::prompts_dir().join(format!("{name}.md"));
-            if !p.exists() {
-                std::fs::write(&p, text)?;
-            }
+            sync_shipped(&Self::prompts_dir().join(format!("{name}.md")), text)?;
         }
         // Built-in actions are written once each; a deleted file stays deleted only if the user
         // leaves a disabled copy (`enabled = false`).
@@ -633,10 +679,10 @@ impl Config {
         }
         crate::selfimprove::init(&Self::self_improvement_dir())?;
         for f in ["CLAUDE.md", "AGENTS.md"] {
-            let p = home_dir().join(f);
-            if !p.exists() {
-                std::fs::write(&p, include_str!("../templates/orchestrator.md"))?;
-            }
+            sync_shipped(
+                &home_dir().join(f),
+                include_str!("../templates/orchestrator.md"),
+            )?;
         }
         if !Self::memory_path().exists() {
             std::fs::write(Self::memory_path(), "# Orchestrator memory\n\nAppend-only notes the orchestrator agent keeps between runs.\n")?;
@@ -719,6 +765,36 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_files_update_unless_edited() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, rec) = (d.path().join("x.md"), d.path().join(".shipped"));
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap();
+        std::fs::write(&p, "old").unwrap();
+        sync_shipped_in(&p, "v1", &rec).unwrap();
+        assert_eq!(read(&p), "v1", "pre-record file replaced");
+        assert_eq!(
+            std::fs::read_dir(d.path())
+                .unwrap()
+                .filter(|e| e
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".bak-"))
+                .count(),
+            1
+        );
+        sync_shipped_in(&p, "v2", &rec).unwrap();
+        assert_eq!(read(&p), "v2", "unedited file follows the shipped version");
+        std::fs::write(&p, "mine").unwrap();
+        sync_shipped_in(&p, "v3", &rec).unwrap();
+        assert_eq!(read(&p), "mine", "an edit is kept");
+        assert_eq!(read(&d.path().join("x.md.new")), "v3");
+        sync_shipped_in(&p, "v3", &rec).unwrap();
+        assert_eq!(read(&p), "mine", "still kept on the next start");
+    }
 
     #[test]
     fn builtin_actions_have_prompts() {
