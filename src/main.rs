@@ -893,7 +893,8 @@ async fn doctor(cfg: &Config) -> Result<()> {
             v["projects"][config::home_dir().to_string_lossy().as_ref()]["hasTrustDialogAccepted"]
                 .as_bool()
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || interactive_transcript_exists(&config::home_dir());
     println!(
         "{} agent folder trusted by Claude Code{}",
         ok(trusted),
@@ -1066,4 +1067,20 @@ async fn daemon(cfg: Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Newer Claude Code versions no longer set `hasTrustDialogAccepted`; an interactive (non `-p`)
+/// session that saved a transcript in the folder could only have started past the trust prompt.
+fn interactive_transcript_exists(dir: &std::path::Path) -> bool {
+    let slug = project::claude_slug(&dir.to_string_lossy());
+    std::fs::read_dir(project::claude_projects_dir().join(slug))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .any(|e| {
+            std::fs::read_to_string(e.path())
+                .map(|t| t.lines().take(50).any(|l| l.contains(r#""entrypoint":"cli""#)))
+                .unwrap_or(false)
+        })
 }
