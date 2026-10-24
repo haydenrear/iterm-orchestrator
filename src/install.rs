@@ -47,7 +47,7 @@ pub fn launchd_plist(iterm_orchestrator_bin: &str) -> String {
   <key>ThrottleInterval</key><integer>10</integer>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{home}/.cargo/bin:{home}/.docker/bin:{home}/.local/bin</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{home}/.cargo/bin:{home}/.docker/bin:{home}/.local/bin:{home}/.skill-manager/bin/cli</string>
     <key>RUST_LOG</key><string>info</string>
   </dict>
   <key>StandardOutPath</key><string>{logs}/iterm-orchestrator.log</string>
