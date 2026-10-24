@@ -31,16 +31,22 @@ plugins {
 validationGraph {
     sourcesDir("sources")
 
-    // The iterm-orchestrator daemon in a Linux container with the fake iTerm backend: hooks in, session
-    // records, actions, user precedence, attention, MCP and pane closure out. Never touches
-    // the host's iTerm2. Testbeds and fixtures are pulled transitively.
+    // The iterm-orchestrator daemon in a Linux container with the fake iTerm backend and a
+    // stand-in agent: hooks in; session records, projects (deduped by repository, worktrees
+    // subsumed), actions queued for the agent, user precedence, attention, MCP, closure and
+    // harvest, spawned agents, the hourly/daily schedule and recovery after a restart out.
+    // Never touches the host's iTerm2. Testbeds and fixtures are pulled transitively.
     testGraph("itermOrchestratorContainer") {
         node("sources/iterm_orchestrator_session_state_machine.py")
         node("sources/iterm_orchestrator_actions_on_completion.py")
         node("sources/iterm_orchestrator_user_precedence.py")
         node("sources/iterm_orchestrator_attention_waiting.py")
         node("sources/iterm_orchestrator_mcp_contract.py")
-        node("sources/iterm_orchestrator_pane_closed.py")
+        node("sources/iterm_orchestrator_projects_deduped.py")
+        node("sources/iterm_orchestrator_session_closure.py")
+        node("sources/iterm_orchestrator_agents_spawned.py")
+        node("sources/iterm_orchestrator_schedule_runs.py")
+        node("sources/iterm_orchestrator_reopen_after_restart.py")
         node("sources/iterm_orchestrator_evidence.py")
     }
 }

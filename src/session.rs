@@ -1,12 +1,17 @@
 //! Per-session state machine, persisted as `~/.iterm-orchestrator/sessions/<id>.json`.
 //!
 //! ```text
-//! discovered -> active -> stopped -> completed -> reviewing -> reviewed -> closed
-//!                 ^          |           |            |            |
-//!                 +----------+-----------+------------+------------+   (user keeps going)
+//! discovered -> active <-> stopped -> completed
+//!                 ^                       |
+//!                 +-----------------------+            (user keeps going)
+//! any live state -> inactive   pane closed, agent exited, or pane missing after a restart
+//! inactive -> active           reopened (by the user or the orchestrator)
+//! inactive -> closed           only by a closure decision (the user, via the agent or the CLI)
+//! closed -> active             the same session resumed later
 //! ```
 //! A record is keyed by the agent's own session id when a hook has revealed it, else by
-//! `pane:<iTerm pane id>` until it does.
+//! `pane:<iTerm pane id>` until it does. Each record links to its project (deduped by GitHub
+//! repository) and worktree; see `project.rs`.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -21,8 +26,7 @@ pub enum SessionState {
     Active,
     Stopped,
     Completed,
-    Reviewing,
-    Reviewed,
+    Inactive,
     Closed,
 }
 
@@ -33,8 +37,7 @@ impl SessionState {
             SessionState::Active => "active",
             SessionState::Stopped => "stopped",
             SessionState::Completed => "completed",
-            SessionState::Reviewing => "reviewing",
-            SessionState::Reviewed => "reviewed",
+            SessionState::Inactive => "inactive",
             SessionState::Closed => "closed",
         }
     }
@@ -43,17 +46,23 @@ impl SessionState {
         use SessionState::*;
         match (self, to) {
             (a, b) if a == b => false,
-            (_, Closed) => true,
             (Closed, Active) | (Closed, Discovered) => true,
             (Closed, _) => false,
+            (_, Closed) => true,
+            (_, Inactive) => true,
+            (Inactive, Active) => true,
+            (Inactive, _) => false,
             (Discovered, _) => true,
             (Active, Stopped) | (Active, Completed) => true,
-            (Stopped, Active) | (Stopped, Completed) | (Stopped, Reviewing) => true,
-            (Completed, Active) | (Completed, Reviewing) | (Completed, Reviewed) => true,
-            (Reviewing, Reviewed) | (Reviewing, Active) => true,
-            (Reviewed, Active) | (Reviewed, Completed) => true,
+            (Stopped, Active) | (Stopped, Completed) => true,
+            (Completed, Active) => true,
             _ => false,
         }
+    }
+
+    /// The session still has (or should have) a live pane.
+    pub fn is_live(self) -> bool {
+        !matches!(self, SessionState::Inactive | SessionState::Closed)
     }
 }
 
@@ -118,6 +127,47 @@ pub struct Restart {
     pub detail: String,
 }
 
+/// The user's answer to "are you closing this session?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// Closing it; ask the session for its self-improvement findings first.
+    CloseRequest,
+    /// Closing it; no self-improvement harvest.
+    CloseSkip,
+    /// Not closing: the user will come back to it.
+    Keep,
+}
+
+impl Decision {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "close_request" | "close" => Self::CloseRequest,
+            "close_skip" => Self::CloseSkip,
+            "keep" => Self::Keep,
+            _ => return None,
+        })
+    }
+    pub fn closes(self) -> bool {
+        matches!(self, Self::CloseRequest | Self::CloseSkip)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Closure {
+    pub at: DateTime<Utc>,
+    pub decision: Decision,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Self-improvement findings collected from a session (at most once per session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Harvest {
+    pub at: DateTime<Utc>,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
@@ -138,6 +188,19 @@ pub struct SessionRecord {
     pub actions: BTreeMap<String, ActionRecord>,
     pub restarts: Vec<Restart>,
     pub history: Vec<Transition>,
+    /// Project key (see `project.rs`); worktrees are subsumed into their project.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub inactive_reason: Option<String>,
+    #[serde(default)]
+    pub closure: Option<Closure>,
+    #[serde(default)]
+    pub harvest: Option<Harvest>,
 }
 
 impl SessionRecord {
@@ -166,6 +229,12 @@ impl SessionRecord {
             actions: BTreeMap::new(),
             restarts: vec![],
             history: vec![],
+            project: None,
+            worktree: None,
+            branch: None,
+            inactive_reason: None,
+            closure: None,
+            harvest: None,
         }
     }
 
@@ -190,6 +259,10 @@ impl SessionRecord {
             SessionState::Closed => self.closed_at = Some(now),
             SessionState::Active => {
                 self.closed_at = None;
+                self.inactive_reason = None;
+                if self.closure.as_ref().map(|c| c.decision) != Some(Decision::Keep) {
+                    self.closure = None;
+                }
             }
             _ => {}
         }
@@ -228,22 +301,38 @@ impl SessionRecord {
             },
         );
         self.last_seen = now;
-        let all_settled = self.actions.values().all(|a| a.status.is_acted());
-        match status {
-            ActionStatus::Nudged | ActionStatus::Notified | ActionStatus::Agent => {
-                self.transition(
-                    SessionState::Reviewing,
-                    &format!("action {name} {}", status_str(status)),
-                    now,
-                );
-            }
-            ActionStatus::Done | ActionStatus::Satisfied
-                if all_settled && self.state == SessionState::Reviewing =>
-            {
-                self.transition(SessionState::Reviewed, "all actions settled", now);
-            }
-            _ => {}
+    }
+
+    /// The session lost its pane or its agent. Only a closure decision closes it.
+    pub fn deactivate(&mut self, reason: &str, now: DateTime<Utc>) -> bool {
+        if !self.state.is_live() {
+            return false;
         }
+        self.inactive_reason = Some(reason.into());
+        self.transition(SessionState::Inactive, reason, now)
+    }
+
+    /// Record the user's closure decision. Closing decisions move the session to closed.
+    pub fn decide(&mut self, decision: Decision, note: &str, now: DateTime<Utc>) {
+        self.closure = Some(Closure {
+            at: now,
+            decision,
+            note: note.into(),
+        });
+        if decision.closes() {
+            self.transition(
+                SessionState::Closed,
+                &format!("closure decision {decision:?}"),
+                now,
+            );
+        }
+        self.last_seen = now;
+    }
+
+    /// Harvest wanted and not yet done.
+    pub fn harvest_pending(&self) -> bool {
+        self.closure.as_ref().map(|c| c.decision) == Some(Decision::CloseRequest)
+            && self.harvest.is_none()
     }
 
     pub fn pending_actions(&self) -> Vec<&str> {
@@ -267,6 +356,7 @@ impl SessionRecord {
     }
 }
 
+#[allow(dead_code)]
 fn status_str(s: ActionStatus) -> &'static str {
     match s {
         ActionStatus::Pending => "pending",
@@ -352,7 +442,8 @@ impl Sessions {
                 Some(real) => {
                     real.pane_id = Some(pane_id.into());
                     real.last_seen = now;
-                    if real.state == SessionState::Closed {
+                    if !real.state.is_live() {
+                        real.pane_id = Some(pane_id.into());
                         real.transition(SessionState::Active, "pane re-bound", now);
                     }
                 }
@@ -376,7 +467,7 @@ impl Sessions {
     pub fn by_pane(&self, pane_id: &str) -> Option<&SessionRecord> {
         self.map
             .values()
-            .filter(|r| r.pane_id.as_deref() == Some(pane_id) && r.state != SessionState::Closed)
+            .filter(|r| r.pane_id.as_deref() == Some(pane_id) && r.state.is_live())
             .max_by_key(|r| r.last_seen)
     }
 
@@ -405,15 +496,32 @@ mod tests {
         assert_eq!(r.state, SessionState::Stopped);
         assert!(r.transition(SessionState::Completed, "pattern", now));
         assert!(r.completed_at.is_some());
-        r.set_action("self_improvement", ActionStatus::Nudged, "typed", now);
-        assert_eq!(r.state, SessionState::Reviewing);
-        r.set_action("self_improvement", ActionStatus::Done, "markers found", now);
-        assert_eq!(r.state, SessionState::Reviewed);
+        r.set_action("self_improvement", ActionStatus::Pending, "queued", now);
+        assert_eq!(r.pending_actions(), vec!["self_improvement"]);
         assert!(!r.transition(SessionState::Discovered, "no", now));
-        assert!(r.transition(SessionState::Closed, "pane gone", now));
+        assert!(r.deactivate("pane closed", now));
+        assert_eq!(r.state, SessionState::Inactive);
         assert!(!r.transition(SessionState::Stopped, "no", now));
-        assert!(r.transition(SessionState::Active, "relaunched", now));
-        assert_eq!(r.history.len(), 7);
+        assert!(!r.deactivate("again", now));
+        r.decide(Decision::CloseRequest, "", now);
+        assert_eq!(r.state, SessionState::Closed);
+        assert!(r.harvest_pending());
+        assert!(r.transition(SessionState::Active, "resumed", now));
+        assert!(r.closure.is_none() && r.inactive_reason.is_none());
+        assert_eq!(r.history.len(), 6);
+    }
+
+    #[test]
+    fn keep_survives_reopen_and_does_not_close() {
+        let now = Utc::now();
+        let mut r = SessionRecord::new("s1", "claude", Some("P"), "n", now);
+        r.transition(SessionState::Active, "prompt", now);
+        r.deactivate("pane closed", now);
+        r.decide(Decision::Keep, "back tomorrow", now);
+        assert_eq!(r.state, SessionState::Inactive);
+        assert!(!r.harvest_pending());
+        r.transition(SessionState::Active, "reopened", now);
+        assert_eq!(r.closure.as_ref().unwrap().decision, Decision::Keep);
     }
 
     #[test]

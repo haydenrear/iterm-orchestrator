@@ -1,5 +1,5 @@
-# ~/.iterm-orchestrator/config.toml — every key optional; defaults shown. Prompts live in ~/.iterm-orchestrator/prompts/,
-# actions in ~/.iterm-orchestrator/actions/, the agent's instructions in ~/.iterm-orchestrator/CLAUDE.md.
+# ~/.iterm-orchestrator/config.toml — every key optional; defaults shown. Prompts live in
+# ~/.iterm-orchestrator/prompts/, actions in actions/, the agent's instructions in CLAUDE.md.
 
 [server]
 port = 47621
@@ -9,29 +9,44 @@ token = "generated-on-first-run"
 poll_secs = 3
 tail_lines = 80
 stall_secs = 600
-low_entropy_threshold = 2.0
-low_entropy_polls = 100
 
 [policy]
-user_quiet_secs = 120
-intervention = "notify"      # default for the built-in attention notices
+user_quiet_secs = 120        # never type into a pane the user touched this recently
+notify_done = true           # tell the user when a session completes or finishes a long turn
+notify_turn_secs = 600
+spawn_agents = true          # let the agent start agents in worktrees (reviews, unfinished PRs)
+max_spawned_per_day = 6
 auto_compact = false
 compact_after_secs = 1800
 
 [agent]
 provider = "claude"          # or "codex"
 # model = "claude-opus-5-5"
-every_mins = 30              # scheduled `iterm-orchestrator agent --once` with prompts/scheduled_review.md; 0 disables
-persistent_session = true
-timeout_secs = 600
+persistent_session = true    # the interactive `iterm-orchestrator agent`; scheduled runs start fresh
+timeout_secs = 900
+allowed_tools = ["Read", "Glob", "Grep", "Edit", "Write"]   # plus the MCP tools; edits stay in ~/.iterm-orchestrator
 
-[brain]                      # `iterm-orchestrator ask`: quick snapshot answers, no tools
-command = ["claude", "-p", "--output-format", "json", "--tools", ""]
-timeout_secs = 180
+[[schedule]]
+name = "hourly"
+every = "1h"
+prompt = "hourly_check"
+timeout_secs = 900
+
+[[schedule]]
+name = "daily"
+at = "21:00"                 # local time; runs on wake if the Mac slept through it
+prompt = "daily_rundown"
+per_project_prompt = "project_review"
+timeout_secs = 1800
+
+[self_improvement]
+# remote = "git@github.com:you/self-improvement.git"   # push after each commit
+max_projects_per_night = 12
 
 [contact]
-channels = ["command"]       # notification | imessage | mail | command
-command = ["iterm-orchestrator-contact"]    # the iterm-orchestrator-contact skill; subject appended, body on stdin
+channels = ["command"]                       # notification | imessage | mail | command
+command = ["iterm-orchestrator-contact"]     # the contact skill; subject appended, body on stdin
+report_channels = ["mail", "notification"]   # the daily rundown
 cooldown_secs = 900
 
 [invariants]

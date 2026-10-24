@@ -23,6 +23,13 @@ def sh(*args: str, input: str | None = None, check: bool = True, timeout: int = 
     return out
 
 
+def sh_bytes(*args: str, timeout: int = 120) -> bytes:
+    out = subprocess.run(list(args), capture_output=True, timeout=timeout)
+    if out.returncode != 0:
+        raise RuntimeError(f"{' '.join(args[:4])}... exited {out.returncode}: {out.stderr.decode()[-2000:]}")
+    return out.stdout
+
+
 def dexec(script: str, input: str | None = None, check: bool = True) -> str:
     """Run a shell snippet inside the container."""
     return sh("docker", "exec", "-i", CONTAINER, "sh", "-c", script, input=input, check=check).stdout

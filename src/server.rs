@@ -154,7 +154,26 @@ pub fn router<I: Iterm + Clone + 'static>(app: App<I>) -> Router {
         .route("/sessions/:id/action", post(session_action::<I>))
         .route("/memory", get(memory_get::<I>).post(memory_put::<I>))
         .route("/prompts/:name", get(prompt::<I>))
-        .route("/actions", get(actions::<I>))
+        .route("/actions", get(actions::<I>).post(register_action::<I>))
+        .route("/agenda", get(agenda::<I>))
+        .route("/projects", get(projects::<I>))
+        .route("/project", get(project::<I>))
+        .route("/projects/register", post(register_project::<I>))
+        .route("/project/reviewed", post(project_reviewed::<I>))
+        .route("/project/transcripts", get(project_transcripts::<I>))
+        .route("/project/search", get(project_search::<I>))
+        .route("/project/prs", get(project_prs::<I>))
+        .route("/project/pr", get(project_pr::<I>))
+        .route("/project/issues", get(project_issues::<I>))
+        .route("/project/issue", post(project_issue::<I>))
+        .route("/sessions/:id/decision", post(session_decision::<I>))
+        .route("/sessions/:id/reopen", post(session_reopen::<I>))
+        .route("/sessions/:id/query", post(session_query::<I>))
+        .route("/sessions/:id/harvest", post(session_harvest::<I>))
+        .route("/spawn", post(spawn::<I>))
+        .route("/report", post(report::<I>))
+        .route("/self-improvement/commit", post(si_commit::<I>))
+        .route("/schedules/:name/run", post(run_schedule::<I>))
         .with_state(app)
 }
 
@@ -465,17 +484,37 @@ pub async fn note_restarts<I: Iterm + Clone + 'static>(
 pub struct NotifyReq {
     pub subject: String,
     pub body: String,
+    /// Override the configured channels for this message.
+    #[serde(default)]
+    pub channels: Vec<String>,
 }
 
 async fn notify<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
     Json(req): Json<NotifyReq>,
 ) -> Result<Json<serde_json::Value>, Err> {
+    let ch = if req.channels.is_empty() {
+        app.contact.send_now(&req.subject, &req.body).await
+    } else {
+        app.contact
+            .send_via(&req.channels, &req.subject, &req.body)
+            .await
+    }
+    .map_err(internal)?;
+    Ok(Json(serde_json::json!({ "channel": ch })))
+}
+
+/// The daily rundown: `contact.report_channels` (mail first by default).
+async fn report<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<NotifyReq>,
+) -> Result<Json<serde_json::Value>, Err> {
     let ch = app
         .contact
-        .send_now(&req.subject, &req.body)
+        .send_via(&app.cfg.contact.report_channels, &req.subject, &req.body)
         .await
         .map_err(internal)?;
+    let _ = app.watcher.store.event("report", None, &req.subject);
     Ok(Json(serde_json::json!({ "channel": ch })))
 }
 
@@ -681,6 +720,715 @@ async fn actions<I: Iterm + Clone + 'static>(
     State(_app): State<App<I>>,
 ) -> Json<Vec<crate::config::ActionSpec>> {
     Json(crate::config::Config::load_actions())
+}
+
+// ---- agenda, projects, closure, harvest, spawn ---------------------------------------------
+
+async fn agenda<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+) -> Json<Vec<crate::agenda::AgendaItem>> {
+    let sessions = app.watcher.sessions.read().await;
+    let projects = app.watcher.projects.read().await;
+    Json(crate::agenda::compute(&sessions, &projects, Utc::now()))
+}
+
+/// A project summary with its sessions counted by state.
+fn project_summary(
+    p: &crate::project::ProjectRecord,
+    sessions: &crate::session::Sessions,
+) -> serde_json::Value {
+    let mut by_state = std::collections::BTreeMap::<&str, usize>::new();
+    for r in sessions
+        .map
+        .values()
+        .filter(|r| r.project.as_deref() == Some(p.key.as_str()))
+    {
+        *by_state.entry(r.state.as_str()).or_default() += 1;
+    }
+    serde_json::json!({
+        "key": p.key, "name": p.name, "registered": p.registered,
+        "github": p.github, "roots": p.roots, "worktrees": p.worktrees.keys().collect::<Vec<_>>(),
+        "sessions": by_state, "last_seen": p.last_seen,
+        "last_review_at": p.self_improvement.last_review_at,
+        "harvest_pending": p.self_improvement.pending, "issues_opened": p.issues.len(),
+    })
+}
+
+async fn projects<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+) -> Json<Vec<serde_json::Value>> {
+    let book = app.watcher.projects.read().await;
+    let sessions = app.watcher.sessions.read().await;
+    Json(
+        book.sorted()
+            .into_iter()
+            .map(|p| project_summary(p, &sessions))
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct KeyQ {
+    pub key: String,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+async fn resolve_project<I: Iterm + Clone + 'static>(
+    app: &App<I>,
+    needle: &str,
+) -> Result<crate::project::ProjectRecord, Err> {
+    let book = app.watcher.projects.read().await;
+    book.resolve(needle)
+        .and_then(|k| book.map.get(&k).cloned())
+        .ok_or_else(|| bad(format!("no project matches {needle:?} (list_projects)")))
+}
+
+fn slug_of(p: &crate::project::ProjectRecord) -> Result<String, Err> {
+    p.github
+        .as_ref()
+        .map(|g| g.slug())
+        .ok_or_else(|| bad(format!("{} has no GitHub remote", p.name)))
+}
+
+async fn project<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let p = resolve_project(&app, &q.key).await?;
+    let sessions = app.watcher.sessions.read().await;
+    let ss: Vec<serde_json::Value> = sessions
+        .sorted()
+        .into_iter()
+        .filter(|r| r.project.as_deref() == Some(p.key.as_str()))
+        .map(|r| serde_json::json!({ "id": r.id, "name": r.name, "state": r.state.as_str(), "worktree": r.worktree, "branch": r.branch, "last_seen": r.last_seen, "closure": r.closure, "harvested": r.harvest.is_some() }))
+        .collect();
+    Ok(Json(serde_json::json!({ "project": p, "sessions": ss })))
+}
+
+#[derive(Deserialize)]
+pub struct RegisterReq {
+    /// A path inside the repository, or an existing project reference.
+    pub project: String,
+    #[serde(default = "yes")]
+    pub registered: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+async fn register_project<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<RegisterReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let path = crate::project::expand_tilde(req.project.trim());
+    let key = if std::path::Path::new(&path).is_dir() {
+        crate::project::resolve_dir(&app.watcher.projects, &path)
+            .await
+            .map(|(k, _)| k)
+            .ok_or_else(|| bad(format!("{path} is not inside a git repository")))?
+    } else {
+        resolve_project(&app, &req.project).await?.key
+    };
+    let mut book = app.watcher.projects.write().await;
+    let r = book
+        .map
+        .get_mut(&key)
+        .ok_or_else(|| bad("project vanished"))?;
+    r.registered = req.registered;
+    let out = serde_json::json!({ "key": r.key, "name": r.name, "registered": r.registered, "roots": r.roots });
+    book.save(&key).map_err(internal)?;
+    let _ = app.watcher.store.event(
+        "project_registered",
+        None,
+        &format!("{key} {}", req.registered),
+    );
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+pub struct ReviewedReq {
+    pub key: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+async fn project_reviewed<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<ReviewedReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let key = resolve_project(&app, &req.key).await?.key;
+    let mut book = app.watcher.projects.write().await;
+    let r = book
+        .map
+        .get_mut(&key)
+        .ok_or_else(|| bad("project vanished"))?;
+    r.self_improvement.last_review_at = Some(Utc::now());
+    r.self_improvement.last_review_note = req.note;
+    book.save(&key).map_err(internal)?;
+    Ok(Json(serde_json::json!({ "key": key })))
+}
+
+fn parse_since(s: &Option<String>) -> Result<Option<chrono::DateTime<Utc>>, Err> {
+    match s.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        None => Ok(None),
+        Some(x) => {
+            if let Ok(d) = humantime::parse_duration(x) {
+                return Ok(Some(
+                    Utc::now() - chrono::Duration::from_std(d).map_err(bad)?,
+                ));
+            }
+            chrono::DateTime::parse_from_rfc3339(x)
+                .map(|t| Some(t.with_timezone(&Utc)))
+                .or_else(|_| {
+                    chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d")
+                        .map(|d| Some(d.and_hms_opt(0, 0, 0).unwrap().and_utc()))
+                })
+                .map_err(|_| bad(format!("bad since {x:?} (try 24h, 7d, 2026-10-01)")))
+        }
+    }
+}
+
+async fn project_transcripts<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let p = resolve_project(&app, &q.key).await?;
+    let since = parse_since(&q.since)?;
+    let mut ts =
+        tokio::task::spawn_blocking(move || crate::project::project_transcripts(&p, since))
+            .await
+            .map_err(internal)?;
+    ts.truncate(q.limit);
+    Ok(Json(serde_json::json!(ts)))
+}
+
+async fn project_search<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let p = resolve_project(&app, &q.key).await?;
+    let since = parse_since(&q.since)?;
+    let (query, limit) = (q.q.clone(), q.limit);
+    let hits = tokio::task::spawn_blocking(move || {
+        let ts = crate::project::project_transcripts(&p, since);
+        crate::project::search_transcripts(&ts, &query, limit)
+    })
+    .await
+    .map_err(internal)?;
+    Ok(Json(serde_json::json!(hits)))
+}
+
+async fn project_prs<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let slug = slug_of(&resolve_project(&app, &q.key).await?)?;
+    Ok(Json(
+        crate::github::pr_list(&slug, q.state.as_deref().unwrap_or("open"))
+            .await
+            .map_err(internal)?,
+    ))
+}
+
+async fn project_pr<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let slug = slug_of(&resolve_project(&app, &q.key).await?)?;
+    let n = q.number.ok_or_else(|| bad("number is required"))?;
+    Ok(Json(
+        crate::github::pr_view(&slug, n).await.map_err(internal)?,
+    ))
+}
+
+async fn project_issues<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Query(q): Query<KeyQ>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let slug = slug_of(&resolve_project(&app, &q.key).await?)?;
+    Ok(Json(
+        crate::github::issue_list(&slug, &q.q)
+            .await
+            .map_err(internal)?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct IssueReq {
+    pub project: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub kind: String,
+}
+
+async fn project_issue<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<IssueReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let p = resolve_project(&app, &req.project).await?;
+    let slug = slug_of(&p)?;
+    let (url, created) = crate::github::issue_create(&slug, &req.title, &req.body, &req.labels)
+        .await
+        .map_err(internal)?;
+    if created {
+        let mut book = app.watcher.projects.write().await;
+        if let Some(r) = book.map.get_mut(&p.key) {
+            r.issues.push(crate::project::IssueRef {
+                at: Utc::now(),
+                url: url.clone(),
+                title: req.title.clone(),
+                kind: if req.kind.is_empty() {
+                    "self-improvement".into()
+                } else {
+                    req.kind.clone()
+                },
+            });
+            let _ = book.save(&p.key);
+        }
+        let _ = app.watcher.store.event("issue_opened", None, &url);
+    }
+    Ok(Json(
+        serde_json::json!({ "url": url, "created": created, "existing": !created }),
+    ))
+}
+
+/// Exact id, id prefix, or a pane reference.
+async fn session_key<I: Iterm + Clone + 'static>(app: &App<I>, id: &str) -> Result<String, Err> {
+    let book = app.watcher.sessions.read().await;
+    if book.map.contains_key(id) {
+        return Ok(id.to_string());
+    }
+    if let Some(k) = book.map.keys().find(|k| k.starts_with(id)) {
+        return Ok(k.clone());
+    }
+    let panes = app.watcher.panes().await;
+    resolve_pane(&panes, id)
+        .and_then(|p| book.by_pane(&p.id))
+        .map(|r| r.id.clone())
+        .ok_or_else(|| bad(format!("no session matches {id:?}")))
+}
+
+#[derive(Deserialize)]
+pub struct DecisionReq {
+    /// `close` (= close_request: harvest findings first), `close_skip`, or `keep`.
+    pub decision: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+async fn session_decision<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+    Json(req): Json<DecisionReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let d = crate::session::Decision::parse(&req.decision)
+        .ok_or_else(|| bad("decision must be close, close_skip or keep"))?;
+    let key = session_key(&app, &id).await?;
+    let (project, state) = {
+        let mut book = app.watcher.sessions.write().await;
+        let r = book.map.get_mut(&key).unwrap();
+        r.decide(d, &req.note, Utc::now());
+        r.set_action(
+            "closure",
+            ActionStatus::Done,
+            &format!("user decided {}", req.decision),
+            Utc::now(),
+        );
+        let out = (r.project.clone(), r.state.as_str());
+        book.save(&key).map_err(internal)?;
+        out
+    };
+    if let Some(pk) = &project {
+        let mut pb = app.watcher.projects.write().await;
+        if let Some(p) = pb.map.get_mut(pk) {
+            if d == crate::session::Decision::CloseRequest
+                && !p.self_improvement.harvested.contains_key(&key)
+            {
+                p.self_improvement.pending.insert(key.clone());
+            } else {
+                p.self_improvement.pending.remove(&key);
+            }
+            let _ = pb.save(pk);
+        }
+    }
+    let _ = app.watcher.store.event(
+        "closure_decision",
+        None,
+        &format!("{key}: {}", req.decision),
+    );
+    Ok(Json(
+        serde_json::json!({ "session": key, "decision": req.decision, "state": state }),
+    ))
+}
+
+async fn session_reopen<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let key = session_key(&app, &id).await?;
+    let r = app
+        .watcher
+        .sessions
+        .read()
+        .await
+        .map
+        .get(&key)
+        .cloned()
+        .unwrap();
+    if r.state.is_live()
+        && r.pane_id
+            .as_ref()
+            .map(|p| futures_contains(&app, p))
+            .unwrap_or(false)
+    {
+        return Err(bad(format!(
+            "{key} is live in pane {}",
+            r.pane_id.unwrap_or_default()
+        )));
+    }
+    let entry = crate::state::RelaunchEntry {
+        pane_id: r.pane_id.clone().unwrap_or_default(),
+        name: r.name.clone(),
+        provider: r.provider.clone(),
+        cwd: r.worktree.clone().or(r.cwd.clone()),
+        agent_session_id: (!key.starts_with("pane:")).then(|| key.clone()),
+    };
+    let cmd = crate::recovery::relaunch_command(&entry)
+        .ok_or_else(|| bad(format!("cannot relaunch a {} session", r.provider)))?;
+    let dir = entry.cwd.clone().unwrap_or_else(|| "~".into());
+    let pane = app
+        .watcher
+        .iterm
+        .open_tab(&dir, &cmd, Some(&r.name))
+        .await
+        .map_err(internal)?;
+    {
+        let mut book = app.watcher.sessions.write().await;
+        if let Some(rec) = book.map.get_mut(&key) {
+            let now = Utc::now();
+            rec.pane_id = Some(crate::hooks::normalize_pane_id(&pane));
+            rec.note_restart("reopen", &format!("{cmd} in {dir}"), now);
+            rec.transition(
+                crate::session::SessionState::Active,
+                "reopened by the orchestrator",
+                now,
+            );
+            rec.set_action("closure", ActionStatus::Done, "reopened", now);
+            let _ = book.save(&key);
+        }
+    }
+    let _ = app
+        .watcher
+        .store
+        .event("session_reopened", Some(&pane), &format!("{key}: {cmd}"));
+    Ok(Json(
+        serde_json::json!({ "session": key, "pane": pane, "command": cmd, "cwd": dir }),
+    ))
+}
+
+fn futures_contains<I: Iterm + Clone + 'static>(app: &App<I>, pane: &str) -> bool {
+    app.watcher
+        .registry
+        .try_read()
+        .map(|r| r.contains_key(pane))
+        .unwrap_or(false)
+}
+
+#[derive(Deserialize)]
+pub struct QueryReq {
+    #[serde(default)]
+    pub prompt: String,
+    /// A prompt name from prompts/ instead of `prompt` (default `self_improvement_query`).
+    #[serde(default)]
+    pub prompt_name: String,
+}
+
+async fn session_query<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+    Json(req): Json<QueryReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let key = session_key(&app, &id).await?;
+    let r = app
+        .watcher
+        .sessions
+        .read()
+        .await
+        .map
+        .get(&key)
+        .cloned()
+        .unwrap();
+    let prompt = if !req.prompt.trim().is_empty() {
+        req.prompt
+    } else {
+        let name = if req.prompt_name.is_empty() {
+            "self_improvement_query"
+        } else {
+            req.prompt_name.as_str()
+        };
+        crate::config::Config::load_prompts()
+            .map_err(internal)?
+            .get(name)
+            .ok_or_else(|| bad(format!("no prompt {name:?}")))?
+            .to_string()
+    };
+    let answer = crate::agent::query_session(&app.cfg, &r, &prompt)
+        .await
+        .map_err(internal)?;
+    let _ = app.watcher.store.event(
+        "session_query",
+        r.pane_id.as_deref(),
+        &format!("{key}\n{answer}"),
+    );
+    Ok(Json(
+        serde_json::json!({ "session": key, "answer": answer }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct HarvestReq {
+    pub detail: String,
+}
+
+async fn session_harvest<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(id): Path<String>,
+    Json(req): Json<HarvestReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let key = session_key(&app, &id).await?;
+    let project = {
+        let mut book = app.watcher.sessions.write().await;
+        let r = book.map.get_mut(&key).unwrap();
+        if let Some(h) = &r.harvest {
+            return Err(bad(format!("{key} was already harvested at {}", h.at)));
+        }
+        r.harvest = Some(crate::session::Harvest {
+            at: Utc::now(),
+            detail: req.detail.clone(),
+        });
+        let p = r.project.clone();
+        book.save(&key).map_err(internal)?;
+        p
+    };
+    if let Some(pk) = &project {
+        let mut pb = app.watcher.projects.write().await;
+        if let Some(p) = pb.map.get_mut(pk) {
+            p.self_improvement.pending.remove(&key);
+            p.self_improvement.harvested.insert(key.clone(), Utc::now());
+            let _ = pb.save(pk);
+        }
+    }
+    let _ = app.watcher.store.event("harvest", None, &key);
+    Ok(Json(
+        serde_json::json!({ "session": key, "project": project }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct SpawnReq {
+    pub project: String,
+    pub task: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub pr: Option<u64>,
+    #[serde(default)]
+    pub provider: String,
+}
+
+async fn spawn<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<SpawnReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    if !app.cfg.policy.spawn_agents {
+        return Err(bad(
+            "spawning agents is off (policy.spawn_agents = false); recommend instead",
+        ));
+    }
+    let p = resolve_project(&app, &req.project).await?;
+    let day = Utc::now() - chrono::Duration::hours(24);
+    let today: usize = app
+        .watcher
+        .projects
+        .read()
+        .await
+        .map
+        .values()
+        .map(|r| r.spawned.iter().filter(|s| s.at > day).count())
+        .sum();
+    if today >= app.cfg.policy.max_spawned_per_day {
+        return Err(bad(format!(
+            "daily cap reached ({today} of policy.max_spawned_per_day = {}); recommend instead",
+            app.cfg.policy.max_spawned_per_day
+        )));
+    }
+    let root = p
+        .primary_root()
+        .ok_or_else(|| bad("project has no root on this machine"))?
+        .to_string();
+    let branch = if req.branch.trim().is_empty() {
+        format!("agent/{}", Utc::now().format("%Y%m%d-%H%M%S"))
+    } else {
+        req.branch.clone()
+    };
+    let wt = crate::project::add_worktree(&root, &branch, req.pr)
+        .await
+        .map_err(internal)?;
+    let provider = if req.provider.is_empty() {
+        "claude"
+    } else {
+        req.provider.as_str()
+    };
+    let cmd = match provider {
+        "claude" => format!("claude {}", crate::iterm::shell_quote(&req.task)),
+        "codex" => format!("codex {}", crate::iterm::shell_quote(&req.task)),
+        other => {
+            return Err(bad(format!(
+                "provider must be claude or codex, got {other}"
+            )))
+        }
+    };
+    let name = format!("agent: {}", wt.rsplit('/').next().unwrap_or(&branch));
+    let pane = app
+        .watcher
+        .iterm
+        .open_tab(&wt, &cmd, Some(&name))
+        .await
+        .map_err(internal)?;
+    {
+        let mut book = app.watcher.projects.write().await;
+        if let Some(r) = book.map.get_mut(&p.key) {
+            r.spawned.push(crate::project::SpawnRef {
+                at: Utc::now(),
+                worktree: wt.clone(),
+                branch: branch.clone(),
+                task: req.task.chars().take(400).collect(),
+                pane_id: Some(pane.clone()),
+            });
+            let _ = book.save(&p.key);
+        }
+    }
+    let _ = app
+        .watcher
+        .store
+        .event("agent_spawned", Some(&pane), &format!("{} {wt}", p.key));
+    Ok(Json(
+        serde_json::json!({ "project": p.key, "worktree": wt, "branch": branch, "pane": pane }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RegisterActionReq {
+    #[serde(flatten)]
+    pub spec: crate::config::ActionSpec,
+    /// The prompt text, saved as prompts/<spec.prompt or name>.md.
+    #[serde(default)]
+    pub prompt_text: String,
+}
+
+async fn register_action<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(mut req): Json<RegisterActionReq>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let name = req.spec.name.trim().to_string();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(bad("action name must be [A-Za-z0-9_-]+"));
+    }
+    const TRIGGERS: [&str; 5] = [
+        "work_completed",
+        "stop",
+        "pane_idle",
+        "session_inactive",
+        "pane_closed",
+    ];
+    if !TRIGGERS.contains(&req.spec.on.as_str()) {
+        return Err(bad(format!("on must be one of {TRIGGERS:?}")));
+    }
+    if !["agent", "agent_now", "nudge", "notify"].contains(&req.spec.mode.as_str()) {
+        return Err(bad("mode must be agent, agent_now, nudge or notify"));
+    }
+    if req.spec.prompt.is_empty() {
+        req.spec.prompt = name.clone();
+    }
+    use crate::config::Config;
+    let prompt_path = Config::prompts_dir().join(format!("{}.md", req.spec.prompt));
+    if !req.prompt_text.trim().is_empty() {
+        std::fs::write(&prompt_path, req.prompt_text.trim().to_string() + "\n")
+            .map_err(internal)?;
+    } else if !prompt_path.exists()
+        && Config::load_prompts()
+            .map_err(internal)?
+            .get(&req.spec.prompt)
+            .is_none()
+    {
+        return Err(bad(format!(
+            "prompt {} does not exist; pass prompt_text",
+            req.spec.prompt
+        )));
+    }
+    req.spec.name = name.clone();
+    let path = Config::actions_dir().join(format!("{name}.toml"));
+    std::fs::write(&path, toml::to_string_pretty(&req.spec).map_err(internal)?)
+        .map_err(internal)?;
+    let _ = app.watcher.store.event("action_registered", None, &name);
+    Ok(Json(
+        serde_json::json!({ "action": name, "path": path, "prompt": prompt_path }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CommitReq {
+    pub message: String,
+}
+
+async fn si_commit<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Json(req): Json<CommitReq>,
+) -> Json<serde_json::Value> {
+    let id = crate::selfimprove::commit(
+        &crate::config::Config::self_improvement_dir(),
+        &req.message,
+        app.cfg.self_improvement.remote.as_deref(),
+    );
+    Json(serde_json::json!({ "commit": id }))
+}
+
+async fn run_schedule<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let spec = app
+        .cfg
+        .schedules
+        .iter()
+        .find(|s| s.name == name)
+        .cloned()
+        .ok_or_else(|| bad(format!("no schedule {name:?}")))?;
+    let _ = app.watcher.store.set_kv(
+        &format!("schedule:{name}"),
+        &chrono::Local::now().to_rfc3339(),
+    );
+    let (cfg, watcher) = (app.cfg.clone(), app.watcher.clone());
+    tokio::spawn(async move { crate::schedule::run_schedule(&cfg, &watcher, &spec).await });
+    Ok(Json(
+        serde_json::json!({ "status": format!("started {name}; results in `iterm-orchestrator events`") }),
+    ))
 }
 
 pub async fn serve<I: Iterm + Clone + 'static>(app: App<I>) -> Result<()> {

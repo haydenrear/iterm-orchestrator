@@ -10,7 +10,11 @@ digraph "itermOrchestratorContainer" {
   "iterm-orchestrator.user.precedence" [label="iterm-orchestrator.user.precedence\n(assertion, uv)"];
   "iterm-orchestrator.attention.waiting" [label="iterm-orchestrator.attention.waiting\n(assertion, uv)"];
   "iterm-orchestrator.mcp.contract" [label="iterm-orchestrator.mcp.contract\n(assertion, uv)"];
-  "iterm-orchestrator.pane.closed" [label="iterm-orchestrator.pane.closed\n(assertion, uv)"];
+  "iterm-orchestrator.projects.deduped" [label="iterm-orchestrator.projects.deduped\n(assertion, uv)"];
+  "iterm-orchestrator.session.closure" [label="iterm-orchestrator.session.closure\n(assertion, uv)"];
+  "iterm-orchestrator.agents.spawned" [label="iterm-orchestrator.agents.spawned\n(assertion, uv)"];
+  "iterm-orchestrator.schedule.runs" [label="iterm-orchestrator.schedule.runs\n(assertion, uv)"];
+  "iterm-orchestrator.session.reopen-after-restart" [label="iterm-orchestrator.session.reopen-after-restart\n(assertion, uv)"];
   "iterm-orchestrator.evidence" [label="iterm-orchestrator.evidence\n(evidence, uv)"];
   "iterm-orchestrator.image.built" -> "iterm-orchestrator.daemon.running";
   "iterm-orchestrator.daemon.running" -> "iterm-orchestrator.workspace.seeded";
@@ -20,10 +24,17 @@ digraph "itermOrchestratorContainer" {
   "iterm-orchestrator.workspace.seeded" -> "iterm-orchestrator.user.precedence";
   "iterm-orchestrator.workspace.seeded" -> "iterm-orchestrator.attention.waiting";
   "iterm-orchestrator.session.lifecycle" -> "iterm-orchestrator.mcp.contract";
-  "iterm-orchestrator.actions.on-completion" -> "iterm-orchestrator.pane.closed";
-  "iterm-orchestrator.mcp.contract" -> "iterm-orchestrator.pane.closed";
-  "iterm-orchestrator.pane.closed" -> "iterm-orchestrator.evidence";
+  "iterm-orchestrator.session.lifecycle" -> "iterm-orchestrator.projects.deduped";
+  "iterm-orchestrator.actions.on-completion" -> "iterm-orchestrator.session.closure";
+  "iterm-orchestrator.mcp.contract" -> "iterm-orchestrator.session.closure";
+  "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.session.closure";
+  "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.agents.spawned";
+  "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.schedule.runs";
+  "iterm-orchestrator.session.closure" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.schedule.runs" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.agents.spawned" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.user.precedence" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.attention.waiting" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.session.reopen-after-restart" -> "iterm-orchestrator.evidence";
   "iterm-orchestrator.session.state-machine" -> "iterm-orchestrator.evidence";
-  "iterm-orchestrator.user.precedence" -> "iterm-orchestrator.evidence";
-  "iterm-orchestrator.attention.waiting" -> "iterm-orchestrator.evidence";
 }

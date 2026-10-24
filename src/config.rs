@@ -6,8 +6,11 @@
 //!   CLAUDE.md          the orchestrator agent's standing instructions (also AGENTS.md for codex)
 //!   prompts/<name>.md  what gets typed into a pane, or handed to the agent, for each action
 //!   actions/<name>.toml  the state-machine actions: when they fire, what satisfies them, how they act
-//!   sessions/<id>.json one record per agent session (state machine, stops, actions, restarts)
-//!   memory.md          free-form memory the orchestrator agent reads and writes
+//!   sessions/<id>.json one record per agent session (state machine, project, closure, harvest)
+//!   projects/<key>.json one record per project, deduped by GitHub repository; worktrees subsumed
+//!   self-improvement/  its own git repository: the cross-project wiki, per-project findings,
+//!                      daily rundowns. The orchestrator agent writes it; the daemon commits it.
+//!   memory.md          short operational memory the orchestrator agent reads and writes
 //!   restarts.jsonl     every docker / iTerm2 / mac restart the orchestrator performed
 //!   iterm-orchestrator.sqlite         the event ledger
 //!   agent/             persisted orchestrator agent session ids, mcp.json
@@ -38,8 +41,81 @@ pub struct Config {
     pub contact: ContactConfig,
     pub invariants: InvariantsConfig,
     pub docker: DockerConfig,
+    pub self_improvement: SelfImprovementConfig,
+    /// `[[schedule]]` entries: the always-on agent's runs.
+    #[serde(rename = "schedule")]
+    pub schedules: Vec<ScheduleSpec>,
     #[serde(skip)]
     pub prompts: Prompts,
+}
+
+/// One scheduled agent run. Exactly one of `every` (a duration, e.g. "1h") or `at` (local
+/// "HH:MM", daily; a slot missed while the Mac slept runs on wake) is set.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScheduleSpec {
+    pub name: String,
+    pub every: Option<String>,
+    pub at: Option<String>,
+    /// Prompt in `prompts/` for the main run.
+    pub prompt: String,
+    /// When set, first run this prompt once per registered project with activity since its last
+    /// review (fresh agent each), then the main prompt.
+    pub per_project_prompt: Option<String>,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+}
+
+impl Default for ScheduleSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            every: None,
+            at: None,
+            prompt: String::new(),
+            per_project_prompt: None,
+            timeout_secs: 900,
+            enabled: true,
+        }
+    }
+}
+
+pub fn default_schedules() -> Vec<ScheduleSpec> {
+    vec![
+        ScheduleSpec {
+            name: "hourly".into(),
+            every: Some("1h".into()),
+            prompt: "hourly_check".into(),
+            timeout_secs: 900,
+            ..Default::default()
+        },
+        ScheduleSpec {
+            name: "daily".into(),
+            at: Some("21:00".into()),
+            prompt: "daily_rundown".into(),
+            per_project_prompt: Some("project_review".into()),
+            timeout_secs: 1800,
+            ..Default::default()
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfImprovementConfig {
+    /// Optional git remote the self-improvement repository is pushed to after each commit.
+    pub remote: Option<String>,
+    /// Cap on per-project reviews in one nightly run (most recently active first).
+    pub max_projects_per_night: usize,
+}
+
+impl Default for SelfImprovementConfig {
+    fn default() -> Self {
+        Self {
+            remote: None,
+            max_projects_per_night: 12,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +146,12 @@ pub struct PolicyConfig {
     pub intervention: Intervention,
     pub auto_compact: bool,
     pub compact_after_secs: u64,
+    /// Notify when a session completes its work, or finishes a turn longer than `notify_turn_secs`.
+    pub notify_done: bool,
+    pub notify_turn_secs: u64,
+    /// Let the agent create worktrees and start agents in new iTerm tabs.
+    pub spawn_agents: bool,
+    pub max_spawned_per_day: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,14 +166,21 @@ pub enum Intervention {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// `claude` or `codex`.
+    /// `claude`, `codex`, or `command` (run `command` with the task on stdin; used by tests).
     pub provider: String,
     pub model: Option<String>,
-    /// Minutes between scheduled `iterm-orchestrator agent --once` reviews run by the daemon. 0 disables.
-    pub every_mins: u64,
-    /// Keep one persistent agent session across runs (memory of past decisions).
+    /// The interactive `iterm-orchestrator agent` resumes one persistent session. Scheduled runs
+    /// always start fresh; their memory is the files under ~/.iterm-orchestrator.
     pub persistent_session: bool,
     pub timeout_secs: u64,
+    /// Tools a headless run may use besides the iterm-orchestrator MCP tools. File edits are
+    /// confined to ~/.iterm-orchestrator (the agent's working directory).
+    pub allowed_tools: Vec<String>,
+    /// For `provider = "command"`.
+    pub command: Vec<String>,
+    /// Overrides how a session is asked a question (default: `claude -p --resume <id>
+    /// --fork-session`); the prompt is on stdin and `ITERM_ORCHESTRATOR_SESSION` names the session.
+    pub query_command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +194,8 @@ pub struct BrainConfig {
 #[serde(default)]
 pub struct ContactConfig {
     pub channels: Vec<String>,
+    /// Channels for the daily rundown, tried in order (the first that delivers wins).
+    pub report_channels: Vec<String>,
     pub imessage_to: String,
     pub mail_to: String,
     pub command: Vec<String>,
@@ -146,15 +237,19 @@ impl Prompts {
 #[serde(default)]
 pub struct ActionSpec {
     pub name: String,
-    /// Trigger: `work_completed`, `stop`, `pane_idle`, `pane_closed`.
+    /// What the action is for; shown to the agent on the agenda.
+    pub description: String,
+    /// Trigger: `work_completed`, `stop`, `pane_idle`, `session_inactive`, `pane_closed`.
     pub on: String,
-    /// Transcript markers; when any is present the action is already satisfied.
+    /// Transcript markers: a hint. When any is present the action is recorded satisfied; with
+    /// none listed, or none present, the agent decides.
     pub satisfied_by: Vec<String>,
     /// Only fire when every one of these paths exists under the session's cwd.
     pub only_in_repo_with: Vec<String>,
     /// Name of the prompt in `prompts/` typed into the pane (nudge) or given to the agent.
     pub prompt: String,
-    /// `notify`, `nudge`, or `agent` (hand the decision to the orchestrator agent).
+    /// `agent` (queue it on the agenda for the next scheduled run), `agent_now` (run the agent
+    /// immediately), `nudge` (type the prompt into the pane), or `notify`.
     pub mode: String,
     /// Seconds to wait after the trigger before judging, so the agent can finish its own close-out.
     pub delay_secs: u64,
@@ -166,11 +261,12 @@ impl Default for ActionSpec {
     fn default() -> Self {
         Self {
             name: String::new(),
+            description: String::new(),
             on: "work_completed".into(),
             satisfied_by: vec![],
             only_in_repo_with: vec![],
             prompt: String::new(),
-            mode: "notify".into(),
+            mode: "agent".into(),
             delay_secs: 20,
             once_per_session: true,
             enabled: true,
@@ -189,6 +285,8 @@ impl Default for Config {
             contact: ContactConfig::default(),
             invariants: InvariantsConfig::default(),
             docker: DockerConfig::default(),
+            self_improvement: SelfImprovementConfig::default(),
+            schedules: default_schedules(),
             prompts: Prompts::default(),
         }
     }
@@ -246,6 +344,10 @@ impl Default for PolicyConfig {
             intervention: Intervention::Notify,
             auto_compact: false,
             compact_after_secs: 1800,
+            notify_done: true,
+            notify_turn_secs: 600,
+            spawn_agents: true,
+            max_spawned_per_day: 6,
         }
     }
 }
@@ -255,9 +357,13 @@ impl Default for AgentConfig {
         Self {
             provider: "claude".into(),
             model: None,
-            every_mins: 30,
             persistent_session: true,
-            timeout_secs: 600,
+            timeout_secs: 900,
+            allowed_tools: ["Read", "Glob", "Grep", "Edit", "Write"]
+                .map(String::from)
+                .to_vec(),
+            command: vec![],
+            query_command: vec![],
         }
     }
 }
@@ -282,6 +388,7 @@ impl Default for ContactConfig {
     fn default() -> Self {
         Self {
             channels: vec!["notification".into()],
+            report_channels: vec!["mail".into(), "notification".into()],
             imessage_to: String::new(),
             mail_to: String::new(),
             command: vec![],
@@ -324,60 +431,98 @@ fn random_token() -> String {
 // ---- default prompts and actions, written on first run ------------------------------------
 
 pub const DEFAULT_PROMPTS: &[(&str, &str)] = &[
-    ("self_improvement", "This session's unit of work is complete. Before anything else, run the tla-spec-dev session review: \
-re-read this session for defects found, blind spots, and skill friction; write attribution rows (CATCH / REACH / BLIND / PRICE) \
-to specs/results/deferred/<ticket>.yaml; record `## Skill changes proposed`; and open one GitHub issue per self-improvement item \
-with the git-issue skill. Finish by listing every file written and every issue opened.\n"),
-    ("tickets_opened", "Work finished but no ticket was opened. Open the follow-up GitHub issues now with the git-issue skill \
-(one per deferred finding or self-improvement item) and list their URLs.\n"),
-    ("bug_attribution", "Before closing: this is a tla-spec-dev repository and no bug attribution rows were written. Add CATCH rows \
-for every defect found this session (channel, area, pinned_by) and REACH/BLIND rows for anything that could not be checked, per \
-skills/spec-double-2/references/bug_attribution.md. Then continue the close-out.\n"),
-    ("scheduled_review", "Scheduled review. Use the iterm-orchestrator tools: list the sessions and panes, read the transcript tail of any session \
-that stopped or completed since your last review, and check each pending action on each session. For every action you judge \
-unsatisfied, either nudge the pane (if it is idle and the user is not typing there) or notify the user, then record the outcome \
-with set_session_action. Append anything worth remembering to memory. Reply with a short summary.\n"),
+    // Typed into a pane (nudge) or sent to a session (query_session).
+    (
+        "self_improvement",
+        include_str!("../templates/prompts/self_improvement.md"),
+    ),
+    (
+        "self_improvement_query",
+        include_str!("../templates/prompts/self_improvement_query.md"),
+    ),
+    (
+        "tickets_opened",
+        include_str!("../templates/prompts/tickets_opened.md"),
+    ),
+    (
+        "bug_attribution",
+        include_str!("../templates/prompts/bug_attribution.md"),
+    ),
+    // Given to the orchestrator agent.
+    ("closure", include_str!("../templates/prompts/closure.md")),
+    (
+        "hourly_check",
+        include_str!("../templates/prompts/hourly_check.md"),
+    ),
+    (
+        "daily_rundown",
+        include_str!("../templates/prompts/daily_rundown.md"),
+    ),
+    (
+        "project_review",
+        include_str!("../templates/prompts/project_review.md"),
+    ),
+    ("synopsis", include_str!("../templates/prompts/synopsis.md")),
     ("orchestrator", include_str!("../templates/orchestrator.md")),
 ];
 
+/// Fill `{{name}}` placeholders in a prompt.
+pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    out
+}
+
+/// The built-in session actions. Every one is judged by the orchestrator agent (`mode = "agent"`):
+/// the daemon only records that the trigger fired, with a marker hint, and queues it on the agenda.
 pub fn builtin_actions() -> Vec<ActionSpec> {
     vec![
         ActionSpec {
+            name: "closure".into(),
+            on: "session_inactive".into(),
+            description: "The session lost its pane or agent. Ask the user whether they are closing it, and whether to harvest its self-improvement findings; or reopen it.".into(),
+            prompt: "closure".into(),
+            mode: "agent".into(),
+            delay_secs: 0,
+            ..Default::default()
+        },
+        ActionSpec {
             name: "self_improvement".into(),
             on: "work_completed".into(),
+            description: "A unit of work finished. Recommend whether this session should run its self-improvement review now.".into(),
             satisfied_by: vec![
                 "Skill changes proposed".into(),
                 "specs/results/deferred/".into(),
-                "self-improvement".into(),
                 "SELF-IMPROVEMENT".into(),
             ],
             prompt: "self_improvement".into(),
+            mode: "agent".into(),
             ..Default::default()
         },
         ActionSpec {
             name: "tickets_opened".into(),
             on: "work_completed".into(),
-            satisfied_by: vec![
-                "gh issue create".into(),
-                "Created issue".into(),
-                "github.com/".into(),
-            ],
+            description: "Work finished. Check that follow-up issues and the PR exist; nothing dangling.".into(),
+            satisfied_by: vec!["gh issue create".into(), "Created issue".into()],
             prompt: "tickets_opened".into(),
+            mode: "agent".into(),
             ..Default::default()
         },
         ActionSpec {
             name: "bug_attribution".into(),
             on: "work_completed".into(),
+            description: "tla-spec-dev repository: defects found this session need attribution rows.".into(),
             satisfied_by: vec![
                 "attribution.yaml".into(),
                 "kind: CATCH".into(),
                 "kind: REACH".into(),
                 "kind: BLIND".into(),
-                "kind: PRICE".into(),
-                "bug_attribution".into(),
             ],
             only_in_repo_with: vec!["specs/".into()],
             prompt: "bug_attribution".into(),
+            mode: "agent".into(),
             ..Default::default()
         },
     ]
@@ -401,6 +546,12 @@ impl Config {
     }
     pub fn sessions_dir() -> PathBuf {
         home_dir().join("sessions")
+    }
+    pub fn projects_dir() -> PathBuf {
+        home_dir().join("projects")
+    }
+    pub fn self_improvement_dir() -> PathBuf {
+        home_dir().join("self-improvement")
     }
     pub fn agent_dir() -> PathBuf {
         home_dir().join("agent")
@@ -435,6 +586,7 @@ impl Config {
             Self::prompts_dir(),
             Self::actions_dir(),
             Self::sessions_dir(),
+            Self::projects_dir(),
             Self::agent_dir(),
         ] {
             std::fs::create_dir_all(&d)?;
@@ -445,14 +597,15 @@ impl Config {
                 std::fs::write(&p, text)?;
             }
         }
-        if std::fs::read_dir(Self::actions_dir())?.next().is_none() {
-            for a in builtin_actions() {
-                std::fs::write(
-                    Self::actions_dir().join(format!("{}.toml", a.name)),
-                    toml::to_string_pretty(&a)?,
-                )?;
+        // Built-in actions are written once each; a deleted file stays deleted only if the user
+        // leaves a disabled copy (`enabled = false`).
+        for a in builtin_actions() {
+            let p = Self::actions_dir().join(format!("{}.toml", a.name));
+            if !p.exists() {
+                std::fs::write(&p, toml::to_string_pretty(&a)?)?;
             }
         }
+        crate::selfimprove::init(&Self::self_improvement_dir())?;
         for f in ["CLAUDE.md", "AGENTS.md"] {
             let p = home_dir().join(f);
             if !p.exists() {
@@ -551,10 +704,27 @@ mod tests {
 
     #[test]
     fn action_spec_round_trips_toml() {
-        let a = builtin_actions().remove(2);
+        let a = builtin_actions().remove(3);
         let text = toml::to_string_pretty(&a).unwrap();
         let back: ActionSpec = toml::from_str(&text).unwrap();
         assert_eq!(a, back);
         assert_eq!(back.only_in_repo_with, vec!["specs/".to_string()]);
+    }
+
+    #[test]
+    fn default_config_round_trips_with_schedules() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(text.contains("[[schedule]]"));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.schedules, default_schedules());
+        assert_eq!(back.schedules[1].at.as_deref(), Some("21:00"));
+    }
+
+    #[test]
+    fn renders_placeholders() {
+        assert_eq!(
+            render("a {{x}} b {{y}}", &[("x", "1"), ("y", "2")]),
+            "a 1 b 2"
+        );
     }
 }

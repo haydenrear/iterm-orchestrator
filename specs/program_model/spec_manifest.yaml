@@ -6,13 +6,18 @@ status:
   model_role: accepted_program_model
   relation_to_current: none_until_ticket_workflow_starts
   relation_to_desired_program_model: none_until_ticket_workflow_starts
-  updated: "2026-10-22"
+  updated: "2026-10-24"
   onboarding:
     status: baseline
-    tlc: "No error; 167,281 distinct states in 6s (Panes={p1,p2}, Actions={self_improvement})"
+    tlc:
+      internal: "No error; 848,241 distinct states in 27s (Panes={p1,p2}, Actions={self_improvement})"
+      attention: "No error; 144 distinct states in <1s"
+    decomposition: "2026-10-24: attention split into Attention.tla; Internal with attention did not finish inside 120s"
     mutations_caught:
-      - "Poll announcing only already-classified panes (the 2026-10-22 first-poll defect) -> WaitingIsAnnounced"
-      - "Judge nudging without the user-quiet check -> UserPrecedence"
+      - "PaneClosed closing the session instead of deactivating it -> ClosedOnlyByDecision"
+      - "Harvest without the already-harvested check -> HarvestAtMostOnce"
+      - "safe_write guard without the user-quiet check -> UserPrecedence"
+      - "Poll announcing only already-classified panes (the 2026-10-22 first-poll defect) -> Attention WaitingIsAnnounced"
     behavioral_validation: "test_graph graph itermOrchestratorContainer (Docker, fake iTerm backend)"
 
 # Per-program complexity and case budgets. These are advisory thresholds read
@@ -23,7 +28,7 @@ status:
 # rationale. Doctrine: SKILL.md "Complexity Budgets Are Advisory".
 budgets:
   tlc_seconds: 120                          # hard external timeout per TLC run
-  max_distinct_states: 200000               # raised: two panes x one action is the smallest model that shows cross-pane interleaving; 167k states, 6s
+  max_distinct_states: 1000000              # raised: two panes x one action x closure decisions; 848k states, 27s
   max_state_space_bound: 1000000            # static declared-representation ceiling; see modular_fuzzing.md
   max_internal_cases_per_component: 200     # spec-unit case cap per component
   max_external_cases_per_action: 50         # Test Graph case cap per external action
@@ -33,7 +38,7 @@ budgets:
   max_symmetric_instances: 2                # component-size heuristic (EXPERIMENTAL fuzzing surface; optional)
   source: defaults+override
   rationale:
-    max_distinct_states: "Two panes are needed to see one pane's writes interleave with another's prompts; TLC finishes in 6s, far inside tlc_seconds."
+    max_distinct_states: "Two panes are needed to see one pane's writes interleave with another's prompts, and the closure decision x harvest count multiplies per pane; TLC finishes in 27s, inside tlc_seconds. Attention was split out to get here."
 
 # Optional dead-weight audit (advisory): add a justification: table linking
 # every declared variable to what depends on it. Schema: one mapping per
@@ -52,6 +57,11 @@ views:
     config: Internal.cfg
     spec: InternalSpec
     generates: spec_unit
+  attention:
+    module: Attention.tla
+    config: Attention.cfg
+    spec: AttentionSpec
+    role: component   # shares up/busy with internal; checked separately for the TLC budget
 
 state:
   ItermOrchestratorState:
@@ -77,16 +87,21 @@ types:
 actions:
   UserPrompt:    "src/watcher.rs Watcher::ingest (UserPromptSubmit) -> SessionRecord::note_prompt"
   QuietPeriod:   "policy.user_quiet_secs elapsing (PaneHistory::user_recently_active)"
-  AgentAsks:     "agent puts a permission prompt on screen (environment)"
+  AgentAsks:     "agent puts a permission prompt on screen (environment) [Attention]"
   AgentCloseOut: "agent writes the action's marker to its transcript (environment)"
   Stop:          "src/watcher.rs Watcher::ingest (Stop) -> note_stop, completion pattern -> Completed + WorkCompleted"
-  Poll:          "src/watcher.rs Watcher::poll_once -> Classifier::classify, should_announce -> Engine::attention"
-  Judge:         "src/invariants.rs Engine::handle -> judge -> act (safe_write | notify) -> SessionRecord::set_action"
-  PaneClosed:    "src/watcher.rs poll_once (pane gone) -> SessionState::Closed"
-  Relaunch:      "src/recovery.rs replay_relaunch_plan"
+  Poll:          "src/watcher.rs Watcher::poll_once -> Classifier::classify, should_announce -> Engine::attention [Attention]"
+  Judge:         "src/invariants.rs Engine::handle -> judge -> act (mode agent: pending on the agenda) -> SessionRecord::set_action"
+  AgentResolve:  "orchestrator agent: set_session_action / nudge (src/server.rs nudge -> Watcher::safe_write)"
+  PaneClosed:    "src/watcher.rs poll_once (pane gone) -> Watcher::deactivate -> SessionState::Inactive + Signal::SessionInactive"
+  SessionEnd:    "src/watcher.rs Watcher::ingest (SessionEnd) -> Watcher::deactivate"
+  Decide:        "src/server.rs session_decision -> SessionRecord::decide (+ ProjectRecord.self_improvement.pending)"
+  Harvest:       "src/server.rs session_query (agent::query_session) + session_harvest (refuses a second harvest)"
+  Reopen:        "src/server.rs session_reopen -> Iterm::open_tab; src/recovery.rs replay_relaunch_plan"
 
 invariants:
-  - InternalInvariant   # TypeOK, UserPrecedence, JudgedOnlyAfterCompletion, SatisfiedMeansMarker, ClosedMeansPaneGone, WaitingIsAnnounced
+  - InternalInvariant   # TypeOK, UserPrecedence, JudgedOnlyAfterCompletion, SatisfiedMeansMarker, PaneGoneMeansNotLive, ClosedOnlyByDecision, HarvestAtMostOnce
+  - WaitingIsAnnounced  # Attention.tla
 
 finite_model:
   Panes: {values: [p1, p2]}

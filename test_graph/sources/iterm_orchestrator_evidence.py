@@ -9,6 +9,7 @@
 the container."""
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import iterm_orchestrator_tg as t  # noqa: E402
 from testgraphsdk import NodeResult, NodeSpec, node  # noqa: E402
 
 SPEC = (NodeSpec("iterm-orchestrator.evidence").kind("evidence")
-        .depends_on("iterm-orchestrator.pane.closed", "iterm-orchestrator.session.state-machine", "iterm-orchestrator.user.precedence", "iterm-orchestrator.attention.waiting")
+        .depends_on("iterm-orchestrator.session.reopen-after-restart", "iterm-orchestrator.session.state-machine")
         .tags("iterm-orchestrator").timeout("60s").side_effects("fs:tmp"))
 
 
@@ -29,7 +30,10 @@ def main(ctx):
     (out / "events.json").write_text(t.sh("curl", "-s", "-H", f"x-iterm-orchestrator-token: {t.TOKEN}", t.base_url() + "/events?limit=500").stdout)
     (out / "writes.jsonl").write_text(t.read_file("/fake/writes.jsonl"))
     (out / "contacts.log").write_text(t.read_file("/iterm-orchestrator/contacts.log"))
-    t.sh("docker", "cp", f"{t.CONTAINER}:/iterm-orchestrator/sessions", str(out / "sessions"))
+    for d in ("sessions", "projects", "self-improvement"):
+        t.sh("docker", "cp", f"{t.CONTAINER}:/iterm-orchestrator/{d}", str(out / d))
+    shutil.rmtree(out / "self-improvement" / ".git", ignore_errors=True)
+    (out / "self-improvement.log").write_text(t.dexec("git -C /iterm-orchestrator/self-improvement log --stat", check=False))
     t.sh("docker", "rm", "-f", t.CONTAINER)
     r = NodeResult.pass_(SPEC.id)
     for f in sorted(out.rglob("*")):

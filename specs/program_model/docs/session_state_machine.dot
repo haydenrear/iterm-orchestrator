@@ -2,19 +2,18 @@
 // Edge labels name the Internal.tla action that takes the edge.
 digraph session {
   rankdir=LR; node [shape=box, style=rounded, fontname="Helvetica"]; edge [fontname="Helvetica", fontsize=10];
+  inactive [style="rounded,filled", fillcolor="#fff3cd"];
+  closed   [style="rounded,filled", fillcolor="#e2e3e5"];
   discovered -> active    [label="UserPrompt / tool hook / pane working"];
   active     -> stopped   [label="Stop"];
   stopped    -> completed [label="Stop(completes)"];
   active     -> completed [label="completion on screen"];
   stopped    -> active    [label="UserPrompt"];
-  completed  -> reviewing [label="Judge (nudged | notified)"];
-  stopped    -> reviewing [label="Judge"];
-  reviewing  -> reviewed  [label="all actions settled"];
-  completed  -> reviewed  [label="set_session_action"];
   completed  -> active    [label="UserPrompt"];
-  reviewing  -> active    [label="UserPrompt (nudge received)"];
-  reviewed   -> active    [label="UserPrompt"];
-  reviewed   -> completed [label="completes again"];
-  closed     -> active    [label="Relaunch"];
-  { discovered active stopped completed reviewing reviewed } -> closed [label="PaneClosed", style=dashed, color=gray40];
+  { discovered active stopped completed } -> inactive [label="PaneClosed | SessionEnd | missing after restart", style=dashed, color=gray40];
+  inactive   -> active    [label="Reopen | UserPrompt"];
+  inactive   -> closed    [label="Decide(close | close_skip) — the user's decision only"];
+  closed     -> active    [label="resumed (Reopen | UserPrompt)"];
+  harvest [shape=note, label="Harvest: query_session in a fork,\nonce per session (close_request)"];
+  closed -> harvest [style=dotted, arrowhead=none];
 }

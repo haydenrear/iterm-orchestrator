@@ -1,15 +1,20 @@
+mod agenda;
 mod agent;
 mod brain;
 mod client;
 mod config;
 mod contact;
+mod github;
 mod hooks;
 mod install;
 mod invariants;
 mod iterm;
 mod mcp;
+mod project;
 mod recovery;
 mod reminders;
+mod schedule;
+mod selfimprove;
 mod server;
 mod session;
 mod snapshot;
@@ -55,13 +60,45 @@ enum Cmd {
         /// Headless one-shot run instead of an interactive session.
         #[arg(long)]
         once: bool,
-        /// The task for a one-shot run (default: the scheduled_review prompt).
+        /// The task for a one-shot run (default: the hourly_check prompt).
         #[arg(long)]
         task: Option<String>,
         /// Start a new agent session instead of resuming the persistent one.
         #[arg(long)]
         fresh: bool,
     },
+    /// What the always-on agent has to look at: inactive sessions, harvests, pending actions, projects.
+    Agenda {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Projects (deduped by GitHub repository; worktrees and clones subsumed).
+    Projects {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register, unregister or show a project.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
+    },
+    /// Answer "are you closing this session?": close (harvest findings first), close_skip, or keep.
+    Decide {
+        session: String,
+        decision: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Reopen an inactive session in a new iTerm tab (`--restarted`: every session a restart took).
+    Reopen {
+        session: Option<String>,
+        #[arg(long)]
+        restarted: bool,
+    },
+    /// A synopsis of what is happening across the terminals, from the agent.
+    Synopsis,
+    /// Run a schedule now (hourly, daily) in the daemon.
+    Run { schedule: String },
     /// Show every pane, its state, open findings and pending reminders.
     Status {
         #[arg(long)]
@@ -130,6 +167,16 @@ enum Cmd {
     Config,
 }
 
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// Register the project a directory belongs to (it gets the nightly review).
+    Add { path: String },
+    /// Stop the nightly review for a project (it stays tracked).
+    Rm { project: String },
+    /// One project with its sessions.
+    Show { project: String },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -148,8 +195,51 @@ async fn main() -> Result<()> {
         Cmd::Ensure => ensure(&cfg).await,
         Cmd::Mcp => mcp::serve(&cfg).await,
         Cmd::Agent { once, task, fresh } => {
-            let out = agent::run(&cfg, task, once, fresh).await?;
+            let out = if once || task.is_some() {
+                let task = task.unwrap_or_else(|| {
+                    config::render(
+                        cfg.prompts.get("hourly_check").unwrap_or("Check."),
+                        &[(
+                            "now",
+                            &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                        )],
+                    )
+                });
+                agent::run_once(
+                    &cfg,
+                    &task,
+                    cfg.agent.timeout_secs,
+                    &agent::RunOpts {
+                        label: "cli".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?
+            } else {
+                agent::interactive(&cfg, fresh).await?
+            };
             println!("{out}");
+            Ok(())
+        }
+        Cmd::Synopsis => {
+            let task = cfg
+                .prompts
+                .get("synopsis")
+                .unwrap_or("Synopsis.")
+                .to_string();
+            println!(
+                "{}",
+                agent::run_once(
+                    &cfg,
+                    &task,
+                    cfg.agent.timeout_secs,
+                    &agent::RunOpts {
+                        label: "synopsis".into(),
+                        ..Default::default()
+                    }
+                )
+                .await?
+            );
             Ok(())
         }
         Cmd::Config => {
@@ -440,6 +530,148 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Agenda { json } => {
+            let items: Vec<serde_json::Value> = c.get("/agenda").await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
+            if items.is_empty() {
+                println!("nothing on the agenda");
+            }
+            for i in items {
+                println!(
+                    "[{}] {}\n    {}{}",
+                    i["kind"].as_str().unwrap_or(""),
+                    i["title"].as_str().unwrap_or(""),
+                    i["detail"].as_str().unwrap_or(""),
+                    i["session"]
+                        .as_str()
+                        .map(|s| format!("\n    session {s}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        Cmd::Projects { json } => {
+            let rows: Vec<serde_json::Value> = c.get("/projects").await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!("{} project(s)", rows.len());
+            for r in rows {
+                println!(
+                    "{} {:<40} {:<28} sessions={} worktrees={} last_review={}",
+                    if r["registered"].as_bool() == Some(true) {
+                        "*"
+                    } else {
+                        " "
+                    },
+                    r["name"].as_str().unwrap_or(""),
+                    r["key"].as_str().unwrap_or(""),
+                    r["sessions"],
+                    r["worktrees"].as_array().map(|a| a.len()).unwrap_or(0),
+                    r["last_review_at"].as_str().unwrap_or("never")
+                );
+            }
+            println!("(* registered: reviewed nightly)");
+            Ok(())
+        }
+        Cmd::Project { cmd } => {
+            let r: serde_json::Value = match cmd {
+                ProjectCmd::Add { path } => {
+                    let abs = std::fs::canonicalize(project::expand_tilde(&path))
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(path);
+                    c.post(
+                        "/projects/register",
+                        &serde_json::json!({ "project": abs, "registered": true }),
+                    )
+                    .await?
+                }
+                ProjectCmd::Rm { project } => {
+                    c.post(
+                        "/projects/register",
+                        &serde_json::json!({ "project": project, "registered": false }),
+                    )
+                    .await?
+                }
+                ProjectCmd::Show { project } => {
+                    c.get(&format!("/project?key={}", urlencode(&project)))
+                        .await?
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        Cmd::Decide {
+            session,
+            decision,
+            note,
+        } => {
+            let r: serde_json::Value = c
+                .post(
+                    &format!("/sessions/{}/decision", urlencode(&session)),
+                    &serde_json::json!({ "decision": decision, "note": note }),
+                )
+                .await?;
+            println!(
+                "{} -> {} ({})",
+                r["session"].as_str().unwrap_or(""),
+                r["decision"].as_str().unwrap_or(""),
+                r["state"].as_str().unwrap_or("")
+            );
+            Ok(())
+        }
+        Cmd::Reopen { session, restarted } => {
+            let ids: Vec<String> = match (session, restarted) {
+                (Some(s), _) => vec![s],
+                (None, true) => {
+                    let items: Vec<serde_json::Value> = c.get("/agenda").await?;
+                    items
+                        .iter()
+                        .filter(|i| {
+                            i["kind"] == "inactive_session"
+                                && i["detail"].as_str().unwrap_or("").contains("restart")
+                        })
+                        .filter_map(|i| i["session"].as_str().map(String::from))
+                        .collect()
+                }
+                (None, false) => anyhow::bail!("name a session, or pass --restarted"),
+            };
+            if ids.is_empty() {
+                println!("nothing to reopen");
+            }
+            for id in ids {
+                match c
+                    .post::<serde_json::Value>(
+                        &format!("/sessions/{}/reopen", urlencode(&id)),
+                        &serde_json::json!({}),
+                    )
+                    .await
+                {
+                    Ok(r) => println!(
+                        "reopened {} in {}: {}",
+                        id,
+                        r["cwd"].as_str().unwrap_or(""),
+                        r["command"].as_str().unwrap_or("")
+                    ),
+                    Err(e) => println!("FAILED {id}: {e:#}"),
+                }
+            }
+            Ok(())
+        }
+        Cmd::Run { schedule } => {
+            let r: serde_json::Value = c
+                .post(
+                    &format!("/schedules/{}/run", urlencode(&schedule)),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            println!("{}", r["status"].as_str().unwrap_or("started"));
+            Ok(())
+        }
         Cmd::Notify { subject, body } => {
             let r: serde_json::Value = c
                 .post(
@@ -457,8 +689,20 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
         | Cmd::Init
         | Cmd::Mcp
         | Cmd::Agent { .. }
+        | Cmd::Synopsis
         | Cmd::Ensure => unreachable!(),
     }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 async fn daemon(cfg: Config) -> Result<()> {
@@ -533,7 +777,7 @@ async fn daemon(cfg: Config) -> Result<()> {
     }
     tasks.spawn(engine.run());
     tasks.spawn(reminders::run(watcher.clone(), contact.clone()));
-    tasks.spawn(agent::schedule_loop(cfg.clone()));
+    tasks.spawn(schedule::run(cfg.clone(), watcher.clone()));
     tasks.spawn(async move {
         if let Err(e) = server::serve(app).await {
             tracing::error!("server: {e:#}");

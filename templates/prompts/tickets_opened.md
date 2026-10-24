@@ -1,0 +1,1 @@
+Work finished. Before you stop: make sure nothing is left dangling. Open the follow-up GitHub issues now with the git-issue skill (one per deferred finding or self-improvement item), make sure the PR exists and is pushed, and list the URLs.

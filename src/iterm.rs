@@ -136,8 +136,7 @@ impl Iterm for AppleScriptIterm {
     }
 
     async fn list_sessions(&self) -> Result<Vec<Session>> {
-        let script = format!(
-            r#"tell application "iTerm2"
+        let script = r#"tell application "iTerm2"
 set fs to ASCII character 31
 set rs to ASCII character 30
 set out to ""
@@ -153,8 +152,7 @@ repeat with w in windows
   end repeat
 end repeat
 return out
-end tell"#
-        );
+end tell"#.to_string();
         let raw = osascript(&script).await?;
         Ok(parse_session_listing(&raw))
     }
@@ -345,7 +343,7 @@ impl FakeIterm {
     }
     fn load(&self) -> Result<Vec<FakeSession>> {
         let text = std::fs::read_to_string(self.path()).unwrap_or_else(|_| "[]".into());
-        Ok(serde_json::from_str(&text).context("parse fake sessions.json")?)
+        serde_json::from_str(&text).context("parse fake sessions.json")
     }
     fn save(&self, v: &[FakeSession]) -> Result<()> {
         let tmp = self.path().with_extension("json.tmp");
@@ -405,7 +403,14 @@ impl Iterm for FakeIterm {
     }
     async fn open_tab(&self, dir: &str, command: &str, name: Option<&str>) -> Result<String> {
         let mut v = self.load()?;
-        let id = format!("FAKE-{:04}", v.len() + 1);
+        // Number past the highest existing fake id: closed tabs leave gaps.
+        let next = v
+            .iter()
+            .filter_map(|f| f.id.strip_prefix("FAKE-")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = format!("FAKE-{next:04}");
         v.push(FakeSession {
             id: id.clone(),
             name: name.unwrap_or("tab").into(),

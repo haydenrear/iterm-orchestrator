@@ -84,7 +84,53 @@ catch:
     pin_note: "cosmetic; no pin"
     skill_change: none
 
+  # ---- 2026-10-24: the always-on agent (projects, closure, harvest, schedules) ----
+  - id: ITO-DF-09
+    summary: "A pane closing closed its session, so a session lost to a restart or a crash was forgotten instead of being reopened or asked about."
+    anchor: Internal.PaneClosed
+    channel: requirements-review
+    channel_note: "the user restated the original requirement (resume work across restarts) against the 2026-10-22 design"
+    area: "Watcher::poll_once pane-gone handling"
+    fixed_by: "src/session.rs SessionState::Inactive + SessionRecord::deactivate; src/watcher.rs Watcher::deactivate and sweep_missing"
+    pinned_by:
+      - "TLC Internal.ClosedOnlyByDecision (mutation closing on PaneClosed is caught)"
+      - "test_graph iterm-orchestrator.session.closure pane_gone_means_inactive_not_closed"
+      - "test_graph iterm-orchestrator.session.reopen-after-restart"
+    skill_change: none
+
+  - id: ITO-DF-10
+    summary: "Project transcript discovery matched Claude project directories by slug prefix, so /r/app also collected transcripts of the sibling repository /r/app-other (the slug flattens '/' and '-')."
+    anchor: UNMODELED/transcript-index
+    channel: unit-test
+    channel_note: "project::tests::finds_and_searches_project_transcripts failed on first run"
+    area: "project::project_transcripts"
+    fixed_by: "prefix-matched transcripts are confirmed by the cwd recorded in the transcript (project::claude_cwd)"
+    pinned_by:
+      - "src/project.rs tests::finds_and_searches_project_transcripts"
+      - "test_graph iterm-orchestrator.projects.deduped sibling_slug_excluded"
+    skill_change: none
+
 reach:
+  - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
+    enforced_on:
+      - "Watcher::deactivate (pane closed, SessionEnd, missing after restart, compaction) never transitions to Closed"
+      - "server session_decision is the only caller of SessionRecord::decide"
+      - "test_graph iterm-orchestrator.session.closure; TLC Internal.ClosedOnlyByDecision"
+    unenforced_on:
+      - "SessionState::can_go allows any live state -> closed; the type does not forbid a future caller from closing directly"
+      - "decide_session is an agent tool: the daemon cannot tell whether the user actually gave the decision (the prompts forbid deciding for the user)"
+    enumerated_by: "reading every caller of SessionRecord::transition(Closed) and decide on 2026-10-24"
+
+  - invariant: "Internal.HarvestAtMostOnce: a session's self-improvement findings are collected once (per-project dedupe)"
+    enforced_on:
+      - "server session_harvest refuses a session that already has a harvest"
+      - "ProjectRecord.self_improvement.harvested; agenda hides harvested sessions"
+      - "test_graph iterm-orchestrator.session.closure second_harvest_refused; TLC Internal.HarvestAtMostOnce"
+    unenforced_on:
+      - "query_session itself is not gated: the agent can query a session repeatedly and append the answer twice to self-improvement/projects/<key>/sessions.md before record_harvest"
+      - "dedupe across sessions of the same project is the agent's job (findings.md merge), not the daemon's"
+    enumerated_by: "reading session_query, session_harvest and the hourly/daily prompts on 2026-10-24"
+
   - invariant: "Internal.UserPrecedence: iterm-orchestrator never types into a busy pane or one the user touched within policy.user_quiet_secs"
     enforced_on:
       - "Watcher::safe_write, used by /send without force, /nudge, MCP send_to_pane and nudge, Engine::act mode=nudge"
@@ -132,14 +178,34 @@ blind:
       - "user activity that produces no UserPromptSubmit hook (typing at a shell prompt, codex or gemini panes)"
     why: "user activity is only observable through hooks; the fake backend has no keystrokes"
 
+  - case: "test_graph iterm-orchestrator.schedule.runs and session.closure (2026-10-24)"
+    passes: true
+    could_not_have_caught:
+      - "the quality of a real agent's judgement: the agent is docker/fake-agent.sh, which calls the real MCP tools but decides nothing"
+      - "`claude -p --resume <id> --fork-session` behaviour: query_session uses agent.query_command (a fake) in the container"
+      - "gh: list_prs, open_issue and repo-id resolution need network and a login; projects key by slug in the container"
+      - "the 21:00 wall-clock slot and sleep catch-up: covered by schedule::tests (due), triggered manually in the graph"
+      - "mail delivery: the report channel is a file-appending command"
+    why: "fixture construction: the testbed replaces the agent, GitHub and the clock"
+
 instrument_defects:
   - id: ITO-TG-01
     summary: "test_graph helper api() JSON-decoded every reply; /hook answers plain `ok`, so iterm-orchestrator.session.lifecycle errored on a working daemon."
     red_was_about: "the instrument, not iterm-orchestrator"
     fixed_by: "test_graph/support/iterm_orchestrator_tg.py _decode"
 
+  - id: ITO-TG-02
+    summary: "FakeIterm::open_tab numbered new tabs len+1, so after a tab closed the next id could collide with a live one."
+    red_was_about: "the instrument (found while writing agents.spawned / reopen-after-restart, before it went red)"
+    fixed_by: "src/iterm.rs FakeIterm::open_tab numbers past the highest existing FAKE id"
+
 skill_changes_proposed:
   - unit: tla-spec-dev
     path: "skills/spec-double-2 scaffold template specs/program_model/tests/test_program_model_onboarding.py"
     hit: "The scaffolded test fails on the minimum baseline: it requires External.tla and testgraph_bindings.yml, which the docstring and SKILL.md call optional (scaffold project --full)."
     proposed: "skipif the optional layer is absent, as applied in this repository"
+
+  - unit: tla-spec-dev
+    path: "skills/spec-double-2/scripts/run_tlc.sh"
+    hit: "SKILL.md says every TLC run gets a hard 120 s external timeout, but run_tlc.sh runs tlc2 with no timeout; an over-budget model ran past 200 s until killed (2026-10-24)."
+    proposed: "wrap the tlc2/java invocation in `timeout ${TLC_SECONDS:-120}` (or a perl alarm where coreutils timeout is missing, as on macOS)"

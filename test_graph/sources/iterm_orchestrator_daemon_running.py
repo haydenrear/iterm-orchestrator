@@ -28,10 +28,13 @@ def main(ctx):
          "-p", "127.0.0.1::47621", ctx.get("iterm-orchestrator.image.built", "image") or t.IMAGE)
     health = t.wait_until(lambda: t.api("GET", "/status"), timeout=60, what="daemon /status")
     layout = t.dexec("ls /iterm-orchestrator /iterm-orchestrator/actions /iterm-orchestrator/prompts")
+    si_log = t.dexec("git -C /iterm-orchestrator/self-improvement log --oneline", check=False)
     return t.finish(NodeResult, SPEC.id, {
         "status_answers": isinstance(health, dict) and "panes" in health,
         "home_has_actions": "self_improvement.toml" in layout,
-        "home_has_prompts": "scheduled_review.md" in layout,
+        "home_has_prompts": all(p in layout for p in ("hourly_check.md", "daily_rundown.md", "project_review.md", "self_improvement_query.md")),
+        "home_has_closure_action": "closure.toml" in layout,
+        "self_improvement_is_a_git_repo": "Initialise self-improvement repository" in si_log,
         "home_has_agent_instructions": "CLAUDE.md" in layout,
     }, container=t.CONTAINER, baseUrl=t.base_url())
 

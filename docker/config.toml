@@ -1,4 +1,5 @@
-# Container test config: fast polls, no docker probe, no scheduled agent, contacts to a file.
+# Container test config: fast polls, no docker probe, contacts to a file, and a stand-in agent
+# (docker/fake-agent.sh) that drives the real MCP tools instead of a logged-in claude.
 [server]
 bind = "0.0.0.0"
 port = 47621
@@ -13,15 +14,34 @@ user_quiet_secs = 3
 intervention = "notify"
 auto_compact = false
 compact_after_secs = 5
+notify_turn_secs = 600
 
 [agent]
-every_mins = 0
+provider = "command"
+command = ["/bin/sh", "/seed/fake-agent.sh"]
+query_command = ["/bin/sh", "/seed/fake-query.sh"]
+timeout_secs = 60
 
 [contact]
 channels = ["command"]
-command = ["/bin/sh", "-c", "{ printf '%s\\t' \"$0\"; tr '\\n' ' '; echo; } >> /iterm-orchestrator/contacts.log"]
+report_channels = ["mail"]
+command = ["/bin/sh", "-c", "{ printf '%s\\t' \"$*\"; tr '\\n' ' '; echo; } >> /iterm-orchestrator/contacts.log", "contact"]
 cooldown_secs = 0
 
 [invariants]
 compaction = true
 docker_health = false
+
+# hourly runs once at daemon start (never ran before); daily only when the graph asks.
+[[schedule]]
+name = "hourly"
+every = "1h"
+prompt = "hourly_check"
+timeout_secs = 60
+
+[[schedule]]
+name = "daily"
+at = "23:59"
+prompt = "daily_rundown"
+per_project_prompt = "project_review"
+timeout_secs = 60

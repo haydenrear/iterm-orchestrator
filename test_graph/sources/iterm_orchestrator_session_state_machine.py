@@ -35,6 +35,8 @@ def main(ctx):
         "persisted_under_session_id": f"{sid}.json" in files,
         "provisional_pane_record_gone": "pane_P-TICKET.json" not in files,
         "cwd_from_hook": r["cwd"] == "/work/tla-repo",
+        "no_review_states": not ({"reviewing", "reviewed"} & {s for p in path for s in p}),
+        "linked_to_project": t.wait_until(lambda: t.session(sid).get("project"), what="project link") == "github.com/acme/tla-repo",
     })
 
 

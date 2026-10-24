@@ -34,10 +34,24 @@ impl Contact {
     }
 
     pub async fn send_now(&self, subject: &str, body: &str) -> Result<String> {
+        self.send_via(&self.cfg.channels, subject, body).await
+    }
+
+    /// Send through the first of `channels` that delivers. With a contact command configured
+    /// (the iterm-orchestrator-contact skill), `mail`, `imessage` and `telegram` go through it as
+    /// `--channel <name>`; otherwise `mail` and `imessage` use Mail.app / Messages.app.
+    pub async fn send_via(&self, channels: &[String], subject: &str, body: &str) -> Result<String> {
         let mut errors = Vec::new();
-        for ch in &self.cfg.channels {
+        let via_command = !self.cfg.command.is_empty();
+        for ch in channels {
             let r = match ch.as_str() {
                 "notification" => notification(subject, body).await,
+                "mail" | "imessage" | "telegram" if via_command => {
+                    let mut cmd = self.cfg.command.clone();
+                    cmd.push("--channel".into());
+                    cmd.push(ch.clone());
+                    command(&cmd, subject, body).await
+                }
                 "imessage" => imessage(&self.cfg.imessage_to, subject, body).await,
                 "mail" => mail(&self.cfg.mail_to, subject, body).await,
                 "command" => command(&self.cfg.command, subject, body).await,

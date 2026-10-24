@@ -1,0 +1,1 @@
+Before closing: this is a tla-spec-dev repository and no bug attribution rows were written. Add CATCH rows for every defect found this session (channel, area, pinned_by) and REACH/BLIND rows for anything that could not be checked, per skills/spec-double-2/references/bug_attribution.md. Then continue the close-out.

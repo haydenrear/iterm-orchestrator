@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, RwLock};
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
 use crate::iterm::Iterm;
+use crate::project::{GitInfo, Projects};
 use crate::session::{pane_key, SessionState, Sessions};
 use crate::snapshot::{detect_provider, Classifier, PaneHistory, PaneState};
 use crate::state::Store;
@@ -27,8 +28,17 @@ pub enum Signal {
         from: PaneState,
         to: PaneState,
     },
-    /// An agent finished a turn (hook Stop).
-    TurnComplete { pane_id: String },
+    /// An agent finished a turn (hook Stop). `turn_secs`: since the user's last prompt.
+    TurnComplete {
+        pane_id: String,
+        turn_secs: Option<i64>,
+    },
+    /// A session lost its pane or its agent (pane closed, SessionEnd, missing after a restart).
+    SessionInactive {
+        session_id: String,
+        pane_id: Option<String>,
+        reason: String,
+    },
     /// A completion pattern fired in a pane: a ticket/PR/epic closed.
     WorkCompleted { pane_id: String },
     /// The user typed a prompt in a pane.
@@ -51,6 +61,10 @@ pub fn should_announce(is_new: bool, before: PaneState, after: PaneState) -> boo
 
 pub type Registry = Arc<RwLock<HashMap<String, PaneHistory>>>;
 pub type SessionBook = Arc<RwLock<Sessions>>;
+pub type ProjectBook = Arc<RwLock<Projects>>;
+/// cwd -> (when resolved, project key and git facts; None when not a git repository).
+type CwdCache =
+    Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Option<(String, GitInfo)>)>>>;
 
 #[derive(Clone)]
 pub struct Watcher<I: Iterm + Clone + 'static> {
@@ -59,14 +73,18 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     pub store: Store,
     pub registry: Registry,
     pub sessions: SessionBook,
+    pub projects: ProjectBook,
     pub classifier: Arc<Classifier>,
     pub signals: broadcast::Sender<Signal>,
+    cwd_cache: CwdCache,
+    swept: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
     pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Result<Self> {
         let (tx, _) = broadcast::channel(256);
         let sessions = Sessions::load(&Config::sessions_dir())?;
+        let projects = Projects::load(&Config::projects_dir())?;
         Ok(Self {
             classifier: Arc::new(Classifier::new(&cfg.watcher)),
             cfg,
@@ -74,8 +92,115 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             store,
             registry: Arc::new(RwLock::new(HashMap::new())),
             sessions: Arc::new(RwLock::new(sessions)),
+            projects: Arc::new(RwLock::new(projects)),
             signals: tx,
+            cwd_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Link a session to the project its cwd belongs to. Git (and `gh`, once per new repository)
+    /// runs off the hot path; results are cached per cwd for ten minutes.
+    fn link_project(&self, session_id: &str, cwd: &str) {
+        let cached = self
+            .cwd_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(cwd).cloned())
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600));
+        let me = self.clone();
+        let (sid, cwd) = (session_id.to_string(), cwd.to_string());
+        tokio::spawn(async move {
+            let resolved = match cached {
+                Some((_, r)) => r,
+                None => {
+                    let r = crate::project::resolve_dir(&me.projects, &cwd).await;
+                    if let Ok(mut c) = me.cwd_cache.lock() {
+                        c.insert(cwd.clone(), (std::time::Instant::now(), r.clone()));
+                    }
+                    r
+                }
+            };
+            let Some((key, info)) = resolved else { return };
+            let mut book = me.sessions.write().await;
+            if let Some(r) = book.map.get_mut(&sid) {
+                if r.cwd.as_deref() != Some(cwd.as_str()) {
+                    return; // moved on since
+                }
+                let wt = info.is_linked_worktree().then(|| info.toplevel.clone());
+                if r.project.as_deref() == Some(key.as_str())
+                    && r.worktree == wt
+                    && r.branch == info.branch
+                {
+                    return;
+                }
+                r.project = Some(key.clone());
+                r.worktree = wt;
+                r.branch = info.branch.clone();
+                let _ = book.save(&sid);
+                let _ = me
+                    .store
+                    .event("session_project", None, &format!("{sid} -> {key}"));
+            }
+        });
+    }
+
+    /// Mark a session inactive and announce it. Only a closure decision closes a session.
+    pub async fn deactivate(&self, session_id: &str, reason: &str) {
+        let pane = {
+            let mut book = self.sessions.write().await;
+            let Some(r) = book.map.get_mut(session_id) else {
+                return;
+            };
+            if !r.deactivate(reason, Utc::now()) {
+                return;
+            }
+            let pane = r.pane_id.clone();
+            let _ = book.save(session_id);
+            pane
+        };
+        let _ = self.store.event(
+            "session_inactive",
+            pane.as_deref(),
+            &format!("{session_id}: {reason}"),
+        );
+        self.emit(Signal::SessionInactive {
+            session_id: session_id.into(),
+            pane_id: pane,
+            reason: reason.into(),
+        });
+    }
+
+    /// After the first poll: sessions that were live before the daemon started but have no pane
+    /// now did not come back after a restart (or a crash).
+    async fn sweep_missing(&self) {
+        if self.swept.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let live: std::collections::HashSet<String> =
+            self.registry.read().await.keys().cloned().collect();
+        let missing: Vec<String> = self
+            .sessions
+            .read()
+            .await
+            .map
+            .values()
+            .filter(|r| r.state.is_live())
+            .filter(|r| {
+                r.pane_id
+                    .as_ref()
+                    .map(|p| !live.contains(p))
+                    .unwrap_or(true)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        for id in missing {
+            self.deactivate(
+                &id,
+                "not reopened after restart (no pane when the daemon started)",
+            )
+            .await;
+        }
     }
 
     /// Update the session record behind a pane. `f` returns a reason string when it changed something.
@@ -99,8 +224,12 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         );
         r.name = pane.name.clone();
         r.last_seen = now;
-        if pane.cwd.is_some() {
-            r.cwd = pane.cwd.clone();
+        let mut relink = None;
+        if let Some(c) = &pane.cwd {
+            if r.cwd.as_deref() != Some(c.as_str()) || r.project.is_none() {
+                relink = Some(c.clone());
+            }
+            r.cwd = Some(c.clone());
         }
         if pane.transcript_path.is_some() {
             r.transcript_path = pane.transcript_path.clone();
@@ -108,6 +237,10 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         f(r, now);
         if let Err(e) = book.save(&key) {
             tracing::warn!("save session {key}: {e:#}");
+        }
+        drop(book);
+        if let Some(cwd) = relink {
+            self.link_project(&key, &cwd);
         }
     }
 
@@ -137,13 +270,14 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                     .store
                     .close_pane(&id, p.last_assistant_message.as_deref());
                 let _ = self.store.event("pane_closed", Some(&id), &p.name);
-                if p.provider.is_agent() {
-                    let mut book = self.sessions.write().await;
-                    if let Some(r) = book.by_pane_mut(&id) {
-                        r.transition(SessionState::Closed, "pane closed", now);
-                        let sid = r.id.clone();
-                        let _ = book.save(&sid);
-                    }
+                let sid = self
+                    .sessions
+                    .read()
+                    .await
+                    .by_pane(&id)
+                    .map(|r| r.id.clone());
+                if let Some(sid) = sid {
+                    self.deactivate(&sid, "pane closed").await;
                 }
                 self.emit(Signal::PaneClosed(id));
             }
@@ -233,6 +367,8 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 .await;
             }
         }
+        drop(reg);
+        self.sweep_missing().await;
         Ok(())
     }
 
@@ -266,6 +402,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             ev.tool_name.as_deref().unwrap_or(""),
         );
         let mut completed_now = false;
+        let turn_secs = p.last_user_input.map(|t| (ev.at - t).num_seconds());
         if ev.is_user_prompt() {
             p.last_user_input = Some(ev.at);
             p.completed_at = None;
@@ -290,7 +427,8 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         drop(reg);
 
         let is_prompt = ev.is_user_prompt();
-        let is_stop = ev.is_stop();
+        let is_end = ev.event == "SessionEnd";
+        let is_stop = ev.is_stop() && !is_end;
         let event_name = ev.event.clone();
         self.with_session(&snapshot, |r, now| {
             if is_prompt {
@@ -327,7 +465,19 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         if is_stop {
             self.emit(Signal::TurnComplete {
                 pane_id: ev.pane_id.clone(),
+                turn_secs,
             });
+        }
+        if is_end {
+            let sid = self
+                .sessions
+                .read()
+                .await
+                .by_pane(&ev.pane_id)
+                .map(|r| r.id.clone());
+            if let Some(sid) = sid {
+                self.deactivate(&sid, "agent session ended").await;
+            }
         }
     }
 

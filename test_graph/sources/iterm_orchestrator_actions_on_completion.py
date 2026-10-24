@@ -5,9 +5,12 @@
 # [tool.uv.sources]
 # testgraphsdk = { path = "../sdk/python", editable = true }
 # ///
-"""Assertion: completed sessions get every configured action judged from their transcript.
-The ticket without close-out is flagged for all three (bug attribution because its repo has
-specs/); the session that did its close-out is marked satisfied and is NOT notified."""
+"""Assertion: on completion the daemon records each action and leaves judgement to the agent.
+
+The ticket session finished without close-out: its actions are pending (on the agenda), not
+nudged or notified by the daemon. The done session did its close-out: satisfied from markers.
+Both completions are announced to the user as "done".
+"""
 from __future__ import annotations
 
 import sys
@@ -29,14 +32,19 @@ def main(ctx):
     did = ctx.get("iterm-orchestrator.session.lifecycle", "doneSession")
     ticket = t.wait_until(lambda: FLAGGED <= set(t.session(tid)["actions"]) and t.session(tid), what="ticket actions")
     done = t.wait_until(lambda: {"self_improvement", "tickets_opened"} <= set(t.session(did)["actions"]) and t.session(did), what="done actions")
-    contacts = t.read_file("/iterm-orchestrator/contacts.log")
+    agenda = t.api("GET", "/agenda")
+    queued = {i["title"].split(" on ")[0] for i in agenda if i["kind"] == "action" and i["session"] == tid}
+    contacts = t.wait_until(lambda: "docs pass (claude) completed" in t.read_file("/iterm-orchestrator/contacts.log")
+                            and t.read_file("/iterm-orchestrator/contacts.log"), what="done notifications")
     return t.finish(NodeResult, SPEC.id, {
-        "ticket_actions_notified": all(ticket["actions"][a]["status"] == "notified" for a in FLAGGED),
-        "ticket_state_reviewing": ticket["state"] == "reviewing",
+        "ticket_actions_pending_for_agent": all(ticket["actions"][a]["status"] == "pending" for a in FLAGGED),
+        "ticket_actions_on_agenda": FLAGGED <= queued,
+        "ticket_state_completed": ticket["state"] == "completed",
         "done_actions_satisfied": all(done["actions"][a]["status"] == "satisfied" for a in ("self_improvement", "tickets_opened")),
         "done_no_bug_attribution_outside_tla_repo": "bug_attribution" not in done["actions"],
-        "user_contacted_about_ticket": "self_improvement: ticket 12" in contacts,
-        "user_not_contacted_about_done": "docs pass" not in contacts,
+        "daemon_typed_no_close_out": not any("self-improvement review" in str(w) for w in t.writes()),
+        "user_told_ticket_done": "ticket 12 (claude) completed its work" in contacts,
+        "user_told_docs_done": "docs pass (claude) completed its work" in contacts,
     })
 
 

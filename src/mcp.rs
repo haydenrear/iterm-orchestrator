@@ -30,7 +30,25 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "read_memory", "description": "Read ~/.iterm-orchestrator/memory.md.", "inputSchema": s(json!({}), vec![]) }),
         json!({ "name": "write_memory", "description": "Append to (or replace) ~/.iterm-orchestrator/memory.md.", "inputSchema": s(json!({ "content": { "type": "string" }, "replace": { "type": "boolean", "default": false } }), vec!["content"]) }),
         json!({ "name": "read_prompt", "description": "Read a prompt from ~/.iterm-orchestrator/prompts/ by name.", "inputSchema": s(json!({ "name": { "type": "string" } }), vec!["name"]) }),
-        json!({ "name": "list_actions", "description": "The configured state-machine actions from ~/.iterm-orchestrator/actions/.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "list_actions", "description": "The configured session actions (the plugin system) from ~/.iterm-orchestrator/actions/.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "register_action", "description": "Add or replace a session action. The daemon then tracks it on every session automatically: when `on` fires it records the action (pending for mode agent) and puts it on the agenda.", "inputSchema": s(json!({ "name": { "type": "string" }, "on": { "type": "string", "description": "work_completed|stop|pane_idle|session_inactive|pane_closed" }, "description": { "type": "string" }, "prompt_text": { "type": "string", "description": "saved as prompts/<name>.md" }, "mode": { "type": "string", "default": "agent", "description": "agent|agent_now|nudge|notify" }, "satisfied_by": { "type": "array", "items": { "type": "string" }, "description": "transcript markers that mean it is already done" }, "only_in_repo_with": { "type": "array", "items": { "type": "string" } }, "delay_secs": { "type": "integer", "default": 20 } }), vec!["name", "on", "description", "prompt_text"]) }),
+        json!({ "name": "agenda", "description": "The deterministic to-do list: inactive sessions awaiting a closure decision or reopen, sessions to harvest, pending session actions, projects due for review, active unregistered projects.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "list_projects", "description": "Projects, deduped by GitHub repository (worktrees and clones subsumed), with session counts by state and review status.", "inputSchema": s(json!({}), vec![]) }),
+        json!({ "name": "get_project", "description": "One project in full: roots, worktrees, sessions, harvested/pending self-improvement, issues opened, agents spawned.", "inputSchema": s(json!({ "project": { "type": "string", "description": "key, owner/name, name, or a path" } }), vec!["project"]) }),
+        json!({ "name": "register_project", "description": "Register (or unregister) a project for the nightly review. Only when the user asked.", "inputSchema": s(json!({ "project": { "type": "string", "description": "a path in the repository, or a project reference" }, "registered": { "type": "boolean", "default": true } }), vec!["project"]) }),
+        json!({ "name": "project_transcripts", "description": "Every agent transcript (Claude Code, Codex) that ran in the project's directories, worktrees included, newest first; also sessions the daemon never saw.", "inputSchema": s(json!({ "project": { "type": "string" }, "since": { "type": "string", "description": "24h, 7d, or a date" }, "limit": { "type": "integer", "default": 50 } }), vec!["project"]) }),
+        json!({ "name": "search_project", "description": "Case-insensitive search across a project's transcripts; one snippet per matching line.", "inputSchema": s(json!({ "project": { "type": "string" }, "query": { "type": "string" }, "since": { "type": "string" }, "limit": { "type": "integer", "default": 30 } }), vec!["project", "query"]) }),
+        json!({ "name": "list_prs", "description": "Pull requests of a project's GitHub repository (gh).", "inputSchema": s(json!({ "project": { "type": "string" }, "state": { "type": "string", "default": "open" } }), vec!["project"]) }),
+        json!({ "name": "get_pr", "description": "One pull request: body, files, reviews, comments, checks.", "inputSchema": s(json!({ "project": { "type": "string" }, "number": { "type": "integer" } }), vec!["project", "number"]) }),
+        json!({ "name": "list_issues", "description": "Open issues of a project's GitHub repository, optionally searched.", "inputSchema": s(json!({ "project": { "type": "string" }, "search": { "type": "string" } }), vec!["project"]) }),
+        json!({ "name": "open_issue", "description": "Open an issue in a project's repository. Returns the existing issue instead when an open one has the same title.", "inputSchema": s(json!({ "project": { "type": "string" }, "title": { "type": "string" }, "body": { "type": "string" }, "labels": { "type": "array", "items": { "type": "string" } }, "kind": { "type": "string", "default": "self-improvement" } }), vec!["project", "title", "body"]) }),
+        json!({ "name": "decide_session", "description": "Record the USER's closure decision for a session: close (harvest its self-improvement findings first), close_skip, or keep. Never decide for the user.", "inputSchema": s(json!({ "session": { "type": "string" }, "decision": { "type": "string" }, "note": { "type": "string" } }), vec!["session", "decision"]) }),
+        json!({ "name": "reopen_session", "description": "Reopen an inactive session in a new iTerm tab in its directory (claude --resume <id>, codex resume).", "inputSchema": s(json!({ "session": { "type": "string" } }), vec!["session"]) }),
+        json!({ "name": "query_session", "description": "Ask a Claude Code session a question in a fork (it keeps its full context; the original conversation is untouched). Default prompt: self_improvement_query.", "inputSchema": s(json!({ "session": { "type": "string" }, "prompt": { "type": "string" }, "prompt_name": { "type": "string" } }), vec!["session"]) }),
+        json!({ "name": "record_harvest", "description": "Mark a session's self-improvement findings as collected (once per session); `detail` says where they were written.", "inputSchema": s(json!({ "session": { "type": "string" }, "detail": { "type": "string" } }), vec!["session", "detail"]) }),
+        json!({ "name": "spawn_agent", "description": "Create a worktree in a project (new branch off the default branch, or a PR's head with `pr`) and start an agent there in a new iTerm tab with `task`. Capped per day.", "inputSchema": s(json!({ "project": { "type": "string" }, "task": { "type": "string" }, "branch": { "type": "string" }, "pr": { "type": "integer" }, "provider": { "type": "string", "default": "claude" } }), vec!["project", "task"]) }),
+        json!({ "name": "send_report", "description": "Send the daily rundown through the report channels (e-mail first).", "inputSchema": s(json!({ "subject": { "type": "string" }, "body": { "type": "string" } }), vec!["subject", "body"]) }),
+        json!({ "name": "commit_self_improvement", "description": "Commit the self-improvement repository now with a message (the daemon also commits after every run).", "inputSchema": s(json!({ "message": { "type": "string" } }), vec!["message"]) }),
     ]
 }
 
@@ -160,6 +178,50 @@ async fn call(client: &Client, name: &str, args: &Value) -> Result<Value> {
                 .await?
         }
         "list_actions" => client.get("/actions").await?,
+        "register_action" => client.post("/actions", args).await?,
+        "agenda" => client.get("/agenda").await?,
+        "list_projects" => client.get("/projects").await?,
+        "get_project" => client.get(&format!("/project?key={}", urlenc(&s("project")))).await?,
+        "register_project" => {
+            client
+                .post(
+                    "/projects/register",
+                    &json!({ "project": s("project"), "registered": args.get("registered").and_then(|v| v.as_bool()).unwrap_or(true) }),
+                )
+                .await?
+        }
+        "project_transcripts" => {
+            client
+                .get(&format!("/project/transcripts?key={}&since={}&limit={}", urlenc(&s("project")), urlenc(&s("since")), n("limit", 50)))
+                .await?
+        }
+        "search_project" => {
+            client
+                .get(&format!("/project/search?key={}&q={}&since={}&limit={}", urlenc(&s("project")), urlenc(&s("query")), urlenc(&s("since")), n("limit", 30)))
+                .await?
+        }
+        "list_prs" => {
+            let state = if s("state").is_empty() { "open".to_string() } else { s("state") };
+            client.get(&format!("/project/prs?key={}&state={}", urlenc(&s("project")), urlenc(&state))).await?
+        }
+        "get_pr" => client.get(&format!("/project/pr?key={}&number={}", urlenc(&s("project")), n("number", 0))).await?,
+        "list_issues" => client.get(&format!("/project/issues?key={}&q={}", urlenc(&s("project")), urlenc(&s("search")))).await?,
+        "open_issue" => client.post("/project/issue", args).await?,
+        "decide_session" => {
+            client
+                .post(&format!("/sessions/{}/decision", urlenc(&s("session"))), &json!({ "decision": s("decision"), "note": s("note") }))
+                .await?
+        }
+        "reopen_session" => client.post(&format!("/sessions/{}/reopen", urlenc(&s("session"))), &json!({})).await?,
+        "query_session" => {
+            client
+                .post(&format!("/sessions/{}/query", urlenc(&s("session"))), &json!({ "prompt": s("prompt"), "prompt_name": s("prompt_name") }))
+                .await?
+        }
+        "record_harvest" => client.post(&format!("/sessions/{}/harvest", urlenc(&s("session"))), &json!({ "detail": s("detail") })).await?,
+        "spawn_agent" => client.post("/spawn", args).await?,
+        "send_report" => client.post("/report", &json!({ "subject": s("subject"), "body": s("body") })).await?,
+        "commit_self_improvement" => client.post("/self-improvement/commit", &json!({ "message": s("message") })).await?,
         other => anyhow::bail!("unknown tool {other}"),
     })
 }
@@ -268,6 +330,18 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"list_sessions") && names.contains(&"write_memory"));
+        for t in [
+            "agenda",
+            "list_projects",
+            "decide_session",
+            "query_session",
+            "spawn_agent",
+            "register_action",
+            "send_report",
+        ] {
+            assert!(names.contains(&t), "missing tool {t}");
+        }
+        assert_eq!(names.len(), 35);
         assert!(handle_request("nope", &json!({})).is_none());
     }
 
