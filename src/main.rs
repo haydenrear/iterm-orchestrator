@@ -343,9 +343,8 @@ async fn ensure(cfg: &Config) -> Result<()> {
     cmd.arg("daemon")
         .stdin(std::process::Stdio::null())
         .stdout(log)
-        .stderr(err)
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        .stderr(err);
+    agent::clean_claude_env_std(&mut cmd);
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);

@@ -79,6 +79,25 @@ fn claude_session_flags(c: &mut Command, cfg: &Config, opts: &RunOpts, mcp: &std
     }
 }
 
+/// Drop the environment a parent Claude Code session leaves behind (`CLAUDECODE`,
+/// `CLAUDE_CODE_*`, notably `CLAUDE_CODE_CHILD_SESSION`, which turns transcript saving off).
+pub fn clean_claude_env(c: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") {
+            c.env_remove(k);
+        }
+    }
+}
+
+/// The same for a std::process::Command (the detached daemon started by `ensure`).
+pub fn clean_claude_env_std(c: &mut std::process::Command) {
+    for (k, _) in std::env::vars() {
+        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") {
+            c.env_remove(k);
+        }
+    }
+}
+
 fn iterm_orchestrator_bin() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -232,9 +251,8 @@ pub fn build_command(
             ))
         }
     };
-    cmd.env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env("ITERM_ORCHESTRATOR_HOME", &home)
+    clean_claude_env(&mut cmd);
+    cmd.env("ITERM_ORCHESTRATOR_HOME", &home)
         .env("ITERM_ORCHESTRATOR_RUN", &opts.label);
     Ok((cmd, save))
 }
@@ -437,9 +455,8 @@ pub async fn run_remote(
     ]);
     claude_session_flags(&mut c, cfg, opts, &mcp);
     c.arg("--").arg(&prompt);
+    clean_claude_env(&mut c);
     c.current_dir(&home)
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env("TERM", "xterm-256color")
         .env("ITERM_ORCHESTRATOR_HOME", &home)
         .env("ITERM_ORCHESTRATOR_RUN", &opts.label)
@@ -643,9 +660,8 @@ pub async fn query_session(cfg: &Config, s: &SessionRecord, prompt: &str) -> Res
             }
         }
     };
+    clean_claude_env(&mut cmd);
     cmd.current_dir(&cwd)
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env("ITERM_ORCHESTRATOR_SESSION", &s.id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

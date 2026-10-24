@@ -39,9 +39,8 @@ impl Brain {
                 Stdio::piped()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_remove("CLAUDECODE")
-            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+            .stderr(Stdio::piped());
+        crate::agent::clean_claude_env(&mut cmd);
         let mut child = cmd.spawn().with_context(|| format!("spawn {bin}"))?;
         if !inline {
             if let Some(mut stdin) = child.stdin.take() {

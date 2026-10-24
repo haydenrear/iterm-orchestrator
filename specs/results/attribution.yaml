@@ -156,6 +156,16 @@ catch:
       - "test_graph iterm-orchestrator.codex.tracked"
     skill_change: none
 
+  - id: ITO-DF-15
+    summary: "Agent sessions (and a daemon started by `ensure` from a Claude Code SessionStart hook) inherited CLAUDE_CODE_CHILD_SESSION from the parent session, which turns transcript saving off: a Remote Control run would never produce the transcript the runner waits for."
+    anchor: UNMODELED/agent-launch
+    channel: operator-running-own-instrument
+    channel_note: "hidden-terminal probe printed 'Transcript saving is off - inherited CLAUDE_CODE_CHILD_SESSION'"
+    area: "agent/brain/ensure process environment (only CLAUDECODE and CLAUDE_CODE_ENTRYPOINT were removed)"
+    fixed_by: "agent::clean_claude_env removes every CLAUDECODE / CLAUDE_CODE_* variable for agents, session queries, the brain and the detached daemon"
+    pinned_by: []
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
