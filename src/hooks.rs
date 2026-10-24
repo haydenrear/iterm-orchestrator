@@ -29,6 +29,9 @@ pub struct AgentEvent {
     pub tool_name: Option<String>,
     pub prompt: Option<String>,
     pub message: Option<String>,
+    /// Synthesized by the daemon (Codex rollout tailing), not delivered by a hook.
+    #[serde(default)]
+    pub synthetic: bool,
 }
 
 pub fn normalize_pane_id(raw: &str) -> String {
@@ -60,6 +63,7 @@ impl AgentEvent {
             tool_name: s("tool_name"),
             prompt: s("prompt").or_else(|| s("user_prompt")),
             message: s("message").or_else(|| s("last_assistant_message")),
+            synthetic: false,
         }
     }
 

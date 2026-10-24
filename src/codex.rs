@@ -228,11 +228,15 @@ pub fn choose_thread<'a>(
         .filter(|t| t.cwd.trim_end_matches('/') == cwd.trim_end_matches('/'))
         .filter(|t| !taken.contains(&t.id))
         .collect();
+    let newest = cands.iter().map(|t| t.updated).max()?;
     if let Some(start) = proc_started {
+        // The thread the tab created, unless the user has since /resume'd another one there: a
+        // start match counts only while it is about as recent as the newest candidate.
         let tol = chrono::Duration::minutes(10);
         if let Some(t) = cands
             .iter()
             .filter(|t| (t.created - start).abs() <= tol)
+            .filter(|t| newest - t.updated <= tol)
             .min_by_key(|t| (t.created - start).abs())
         {
             return Some((t, "started"));
@@ -362,6 +366,7 @@ impl Tracker {
         let current = self.bindings.get(pane).cloned();
         let rebind = match &current {
             None => true,
+            Some(b) if b.how == "hook" => false,
             Some(b) if b.thread.cwd != cwd => true,
             // Working, its thread still for a minute, another same-cwd thread moving: /resume.
             Some(b) => {
@@ -404,8 +409,49 @@ impl Tracker {
         self.events(pane)
     }
 
+    /// A Codex hook named the thread this tab is in: authoritative. While hooks report for the
+    /// tab, the rollout is not turned into events (the hooks already deliver them).
+    pub fn adopt(
+        &mut self,
+        pane: &str,
+        thread_id: &str,
+        rollout: &str,
+        cwd: &str,
+    ) -> Option<String> {
+        let prev = self.bindings.get(pane).map(|b| b.thread.id.clone());
+        let thread = self
+            .threads()
+            .iter()
+            .find(|t| t.id == thread_id)
+            .cloned()
+            .unwrap_or_else(|| CodexThread {
+                id: thread_id.into(),
+                rollout_path: rollout.into(),
+                cwd: cwd.into(),
+                title: String::new(),
+                first_user_message: String::new(),
+                git_branch: None,
+                source: String::new(),
+                created: Utc::now(),
+                updated: Utc::now(),
+            });
+        let offset = std::fs::metadata(rollout).map(|m| m.len()).unwrap_or(0);
+        self.bindings.insert(
+            pane.into(),
+            Binding {
+                thread,
+                how: "hook",
+                offset,
+            },
+        );
+        prev.filter(|p| p != thread_id)
+    }
+
     fn events(&mut self, pane: &str) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
         let b = self.bindings.get_mut(pane)?;
+        if b.how == "hook" {
+            return Some((b.thread.clone(), Some(vec![])));
+        }
         let (lines, offset) = read_new(&b.thread.rollout_path, Some(b.offset));
         b.offset = offset;
         let evs: Vec<RolloutEvent> = lines.iter().filter_map(|l| parse_line(l)).collect();
@@ -444,8 +490,17 @@ mod tests {
             thread("other", "/w/lib", 300, 0),
         ];
         let started = Some(Utc::now() - chrono::Duration::minutes(302));
+        // "mine" was created by the tab but "old" is the one moving now (the user resumed it)
         assert_eq!(
             choose_thread("/w/app", started, &ts, &[]).map(|(t, h)| (t.id.as_str(), h)),
+            Some(("old", "recent"))
+        );
+        let fresh = vec![
+            thread("old", "/w/app", 6000, 9),
+            thread("mine", "/w/app", 300, 1),
+        ];
+        assert_eq!(
+            choose_thread("/w/app", started, &fresh, &[]).map(|(t, h)| (t.id.as_str(), h)),
             Some(("mine", "started"))
         );
         assert_eq!(

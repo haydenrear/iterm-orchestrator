@@ -79,6 +79,8 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     cwd_cache: CwdCache,
     swept: Arc<std::sync::atomic::AtomicBool>,
     pub codex: Arc<std::sync::Mutex<crate::codex::Tracker>>,
+    /// Sessions a tab left for another Codex thread, deactivated after the poll.
+    superseded: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
@@ -98,6 +100,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             cwd_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
+            superseded: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -217,6 +220,28 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             Some(id) => book.bind(&pane.id, id, now),
             None => pane_key(&pane.id),
         };
+        // A pane shows one session: older live records on it were left (a new Claude session in the
+        // same tab, a Codex /resume of another thread).
+        let left: Vec<String> = book
+            .map
+            .values()
+            .filter(|r| {
+                r.pane_id.as_deref() == Some(pane.id.as_str()) && r.id != key && r.state.is_live()
+            })
+            .filter(|_| pane.agent_session_id.is_some())
+            .map(|r| r.id.clone())
+            .collect();
+        for old in &left {
+            if let Some(r) = book.map.get_mut(old) {
+                r.deactivate("its tab moved on to another session", now);
+                let _ = book.save(old);
+            }
+            self.emit(Signal::SessionInactive {
+                session_id: old.clone(),
+                pane_id: Some(pane.id.clone()),
+                reason: "its tab moved on to another session".into(),
+            });
+        }
         let r = book.get_or_create(
             &key,
             pane.provider.as_str(),
@@ -388,6 +413,15 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         for ev in codex_events {
             self.ingest(ev).await;
         }
+        let gone: Vec<String> = self
+            .superseded
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for sid in gone {
+            self.deactivate(&sid, "its tab switched to another Codex thread")
+                .await;
+        }
         self.sweep_missing().await;
         Ok(())
     }
@@ -405,9 +439,15 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         let Ok(mut tracker) = self.codex.lock() else {
             return vec![];
         };
+        let prev = tracker.bindings.get(pane).map(|b| b.thread.id.clone());
         let Some((thread, events)) = tracker.sync(pane, cwd, started, working) else {
             return vec![];
         };
+        if let Some(old) = prev.filter(|p| *p != thread.id) {
+            if let Ok(mut q) = self.superseded.lock() {
+                q.push(old);
+            }
+        }
         let ev = |event: &str, prompt: Option<String>, message: Option<String>| AgentEvent {
             at: now,
             provider: crate::snapshot::Provider::Codex,
@@ -419,6 +459,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             tool_name: None,
             prompt,
             message,
+            synthetic: true,
         };
         match events {
             None => {
@@ -463,6 +504,19 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         }
         if let Some(t) = &ev.transcript_path {
             p.transcript_path = Some(t.clone());
+        }
+        if ev.provider == crate::snapshot::Provider::Codex && !ev.synthetic {
+            if let (Some(sid), Some(t)) = (&ev.session_id, &ev.transcript_path) {
+                let cwd = ev.cwd.clone().or(p.cwd.clone()).unwrap_or_default();
+                let left = self
+                    .codex
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.adopt(&ev.pane_id, sid, t, &cwd));
+                if let (Some(old), Ok(mut q)) = (left, self.superseded.lock()) {
+                    q.push(old);
+                }
+            }
         }
         let _ = self.store.event(
             &format!("hook:{}", ev.event),

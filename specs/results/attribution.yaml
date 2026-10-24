@@ -144,6 +144,18 @@ catch:
       - "src/prs.rs tests::detects_created_prs_not_mentions"
     skill_change: none
 
+  - id: ITO-DF-14
+    summary: "A Codex tab was bound to the thread its process created at launch, although the user had /resume'd another thread there; the authoritative Codex hook binding was overridden after a daemon restart, leaving two live sessions on one tab."
+    anchor: Internal.Stop
+    channel: operator-running-own-instrument
+    channel_note: "first live run on the Mac: codex_bound picked an idle, untitled thread; the hook had named the active one"
+    area: "codex::choose_thread / Tracker::sync; one live session per pane"
+    fixed_by: "hook bindings are authoritative (Tracker::adopt, no rollout events while hooks report); a start-time match must be about as recent as the newest candidate; a pane's older live sessions are deactivated when it binds a new one"
+    pinned_by:
+      - "src/codex.rs tests::matches_by_start_time_then_recency_and_respects_taken"
+      - "test_graph iterm-orchestrator.codex.tracked"
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
