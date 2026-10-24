@@ -14,13 +14,17 @@ Two halves:
   (deduped by GitHub repository; worktrees and clones subsumed), indexes every transcript per
   project, computes the agenda, runs the schedule, and enforces the safety rules. It judges
   nothing.
-- **The always-on agent** (a Claude Code or Codex session in `~/.iterm-orchestrator`, with
-  the `iterm-orchestrator` MCP tools) makes the calls. Every hour it reopens what a restart
-  took, asks you about sessions that went inactive, harvests self-improvement findings from
-  sessions you close, judges pending session actions, and chases dangling PRs and issues
-  (spawning reviewer agents in worktrees). Every night at 21:00 it reviews each registered
-  project, opens deduplicated self-improvement issues, compacts a version-controlled
-  cross-project wiki, and e-mails you a daily rundown of actionable items.
+- **The always-on agent** (a Claude Code session in `~/.iterm-orchestrator`, with the
+  `iterm-orchestrator` MCP tools) makes the calls, in one session every three hours and one at
+  21:00. Every 3 hours it reopens what a restart took, asks you about sessions that went
+  inactive, harvests self-improvement findings from sessions you close, judges pending session
+  actions, chases dangling PRs and issues (spawning reviewer agents in worktrees), and reviews
+  disk usage. At 21:00 it reviews each registered project, keeps pain points and improvement
+  candidates per project and across projects in a version-controlled wiki, opens deduplicated
+  issues, and sends you a rundown of actionable items and candidates to decide on.
+- **You can answer it.** Each run is a Remote Control session: it appears in the Claude app and
+  on claude.ai/code ("iterm-orchestrator check Sat 15:00"), so you reply there to continue it.
+  The next run stops the previous session. `iterm-orchestrator attach` takes it over in a tab.
 
 You always take precedence: nothing is typed into a pane that is working or that you touched
 in the last two minutes, and no session is closed without your decision.
@@ -46,9 +50,9 @@ prompts/<name>.md    hourly_check, daily_rundown, project_review, closure, synop
 actions/<name>.toml  session actions: the plugin system (trigger, prompt, mode)
 sessions/<id>.json   one record per agent session: state, project, worktree, closure, harvest
 projects/<key>.json  one record per project: roots, worktrees, registration, reviews, issues, spawns
-self-improvement/    a git repository the agent writes and the daemon commits after every run:
-  wiki/              cross-project: index, patterns, methodology, plugins/<name>
-  projects/<key>/    per project: README, findings (compacted), sessions (harvests), log
+self-improvement/    a git repository the agent writes and the daemon commits:
+  wiki/              across projects: pain-points, candidates, methodology, plugins/<name>, index
+  projects/<owner__name>/  per project: pain-points, candidates, sessions (harvests), README, log
   daily/<date>.md    the daily rundown (kept 30 days)
 memory.md            short operational memory between runs
 restarts.jsonl       every docker / iTerm2 / mac restart and reopen
@@ -73,6 +77,24 @@ it) or asks you: closing it? harvest its self-improvement findings first? Answer
 A harvest asks the session itself, in a fork (`claude -p --resume <id> --fork-session`), so it
 answers with its full context and the original conversation is untouched. Each session is
 harvested once; findings are deduped per project and across projects in the wiki.
+
+### Claude Code and Codex
+
+Claude Code sessions report through the plugin's hooks. Codex sessions are read from what Codex
+records itself: its thread index (`~/.codex/state_<n>.sqlite`: every thread with its rollout,
+cwd, title, first message, branch, including desktop and IDE threads with no tab) and the rollout
+of the thread a tab is showing. A Codex tab is matched to its thread by cwd and by the tab
+process's start time against the thread's creation (else recent activity; a binding moves when
+you `/resume` another thread); new rollout lines become turns exactly like Claude's hooks. So
+both get session ids, stops, completion, transcripts, `reopen` (`codex resume <id>`) and
+harvests (`codex exec fork <id> --ephemeral -s read-only`).
+
+### Agent PRs
+
+Every ten minutes the daemon scans recent transcripts (Claude and Codex) for PRs an agent created
+(`gh pr create` and its output URL), labels them `agent` on GitHub (creating the label), and
+records them on the project with the session that opened them. Agents started by `spawn_agent`
+are told to label their PRs too.
 
 ### Projects
 
@@ -104,25 +126,37 @@ Built-ins: `closure` (on `session_inactive`), `self_improvement`, `tickets_opene
 `bug_attribution` (repos with `specs/`). The agent adds its own with `register_action`; from then
 on the daemon records it on every session when its trigger fires.
 
-### Schedule
+### Schedule, sessions and budget
 
 ```toml
+[agent]
+provider = "claude"
+model = "claude-opus-5-5"     # optional; `iterm-orchestrator config set agent.model <id>`
+mode = "remote"               # remote: Remote Control session you can continue | headless: claude -p
+permission_mode = "auto"      # Claude Code's classifier judges each tool call; all projects in scope
+effort = "medium"
+max_runs_per_day = 10         # scheduled sessions per day, hard cap
+max_budget_usd_per_run = 5.0  # headless runs (--max-budget-usd)
+
 [[schedule]]
-name = "hourly"
-every = "1h"
-prompt = "hourly_check"
+name = "check"
+every = "3h"
+prompt = "periodic_check"
+# model = "claude-sonnet-5-5" # per-schedule override
 
 [[schedule]]
 name = "daily"
-at = "21:00"                       # local; a slot missed while the Mac slept runs on wake
-prompt = "daily_rundown"
-per_project_prompt = "project_review"   # one fresh agent per registered project first
+at = "21:00"                  # local; a slot missed while the Mac slept runs on wake
+prompt = "daily_rundown"      # also does the per-project reviews: one session
+resets = ["check"]            # the 21:00 session covers that slot's check
 ```
 
-Scheduled runs start fresh (`claude -p`, tools: the MCP tools plus Read/Glob/Grep/Edit/Write,
-edits confined to `~/.iterm-orchestrator`); their memory is the files. Runs are serialized; the
-last start of each is kept in the ledger, so a restart neither repeats nor skips one. After each
-run the daemon commits `self-improvement/` (and pushes, with `self_improvement.remote`).
+One agent session per run: at most 8 checks and 1 daily session a day, capped by
+`max_runs_per_day`. An idle Remote Control session costs nothing until you continue it. Config
+changes (model, effort, prompts) apply from the next run without restarting the daemon. Each run
+gets every tracked project, Claude Code's transcripts and Codex's sessions as `--add-dir`;
+permission denials are logged (`iterm-orchestrator doctor`). The daemon commits
+`self-improvement/` after each run and whenever it has been quiet for two minutes.
 
 ## Use
 
@@ -133,7 +167,11 @@ iterm-orchestrator projects                # projects, sessions by state, review
 iterm-orchestrator project add ~/src/app   # register for the nightly review
 iterm-orchestrator decide <session> close  # close_skip | keep
 iterm-orchestrator reopen <session>        # or --restarted: everything a restart took
-iterm-orchestrator run hourly|daily        # run a schedule now
+iterm-orchestrator run check|daily         # run a schedule now
+iterm-orchestrator attach                  # take the live agent session over in a tab
+iterm-orchestrator doctor                  # is everything the agent needs in place?
+iterm-orchestrator disk                    # disk usage and the largest agent leftovers
+iterm-orchestrator config set agent.model claude-sonnet-5-5
 iterm-orchestrator agent                   # talk to the always-on agent (persistent session)
 iterm-orchestrator status | sessions | session <id> | events
 iterm-orchestrator send <pane> "yes" | nudge <pane> <prompt> | remind "..." --in 45m
@@ -147,7 +185,7 @@ MCP tools (`iterm-orchestrator mcp`): terminals (`list_panes`, `read_screen`), s
 `decide_session`, `query_session`, `record_harvest`, `spawn_agent`, `nudge`, `send_to_pane`,
 `set_session_action`, `notify`, `send_report`, `remind`, `close_pane`, `recover`), extending
 (`register_action`, `list_actions`, `read_prompt`), memory (`read_memory`, `write_memory`,
-`commit_self_improvement`), `recent_events`.
+`commit_self_improvement`), `disk_report`, `recent_events`.
 
 ## Install
 
@@ -178,6 +216,9 @@ Defects found so far, and what each test cannot see, are in `specs/results/attri
 src/main.rs        CLI, daemon assembly, hook relay, ensure
 src/config.rs      ~/.iterm-orchestrator layout, config.toml, schedules, prompts, actions
 src/session.rs     session state machine, closure decisions, harvests
+src/codex.rs       Codex thread index, tab-to-thread matching, rollout tailing
+src/prs.rs         agent PR detection in transcripts, `agent` label
+src/disk.rs        disk facts for cleanup recommendations
 src/project.rs     git/worktree resolution, project dedupe, transcript index and search, worktrees for spawned agents
 src/agenda.rs      the deterministic agenda
 src/schedule.rs    the hourly/daily clock and nightly per-project fan-out
@@ -194,8 +235,9 @@ src/snapshot.rs src/hooks.rs src/reminders.rs src/brain.rs src/contact.rs src/re
 
 ## Known limits
 
-- Codex and Gemini panes get screen-based state only (no hooks); `query_session` forks Claude
-  Code sessions only.
+- Gemini panes get screen-based state only.
+- Codex tab-to-thread matching is inferred (cwd, start time, activity); two Codex tabs in the
+  same directory started within minutes of each other can be swapped until one of them moves.
 - Completion patterns and action markers are heuristics over the transcript tail; the agent
   makes the real call.
 - Spawned agents are capped by `policy.max_spawned_per_day` (6); `policy.spawn_agents = false`

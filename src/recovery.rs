@@ -91,7 +91,10 @@ pub fn relaunch_command(e: &RelaunchEntry) -> Option<String> {
             Some(id) => format!("claude --resume {}", shell_quote(id)),
             None => "claude --continue".into(),
         }),
-        Provider::Codex => Some("codex resume --last".into()),
+        Provider::Codex => Some(match &e.agent_session_id {
+            Some(id) => format!("codex resume {}", shell_quote(id)),
+            None => "codex resume --last".into(),
+        }),
         Provider::Gemini => Some("gemini".into()),
         _ => None,
     }
@@ -176,8 +179,14 @@ mod tests {
         assert!(relaunch_command(&e2).is_none());
         let e3 = RelaunchEntry {
             provider: "codex".into(),
+            ..e.clone()
+        };
+        assert_eq!(relaunch_command(&e3).unwrap(), "codex resume 's 1'");
+        let e4 = RelaunchEntry {
+            provider: "codex".into(),
+            agent_session_id: None,
             ..e
         };
-        assert_eq!(relaunch_command(&e3).unwrap(), "codex resume --last");
+        assert_eq!(relaunch_command(&e4).unwrap(), "codex resume --last");
     }
 }

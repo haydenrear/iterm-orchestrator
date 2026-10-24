@@ -48,6 +48,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "record_harvest", "description": "Mark a session's self-improvement findings as collected (once per session); `detail` says where they were written.", "inputSchema": s(json!({ "session": { "type": "string" }, "detail": { "type": "string" } }), vec!["session", "detail"]) }),
         json!({ "name": "spawn_agent", "description": "Create a worktree in a project (new branch off the default branch, or a PR's head with `pr`) and start an agent there in a new iTerm tab with `task`. Capped per day.", "inputSchema": s(json!({ "project": { "type": "string" }, "task": { "type": "string" }, "branch": { "type": "string" }, "pr": { "type": "integer" }, "provider": { "type": "string", "default": "claude" } }), vec!["project", "task"]) }),
         json!({ "name": "send_report", "description": "Send the daily rundown through the report channels (e-mail first).", "inputSchema": s(json!({ "subject": { "type": "string" }, "body": { "type": "string" } }), vec!["subject", "body"]) }),
+        json!({ "name": "disk_report", "description": "Free space per volume and the largest things agents pile up: worktrees (merged or not), build outputs in tracked projects, agent transcripts, package caches, docker system df. Recommend cleanup; never delete.", "inputSchema": s(json!({}), vec![]) }),
         json!({ "name": "commit_self_improvement", "description": "Commit the self-improvement repository now with a message (the daemon also commits after every run).", "inputSchema": s(json!({ "message": { "type": "string" } }), vec!["message"]) }),
     ]
 }
@@ -221,6 +222,7 @@ async fn call(client: &Client, name: &str, args: &Value) -> Result<Value> {
         "record_harvest" => client.post(&format!("/sessions/{}/harvest", urlenc(&s("session"))), &json!({ "detail": s("detail") })).await?,
         "spawn_agent" => client.post("/spawn", args).await?,
         "send_report" => client.post("/report", &json!({ "subject": s("subject"), "body": s("body") })).await?,
+        "disk_report" => client.get("/disk").await?,
         "commit_self_improvement" => client.post("/self-improvement/commit", &json!({ "message": s("message") })).await?,
         other => anyhow::bail!("unknown tool {other}"),
     })
@@ -341,7 +343,7 @@ mod tests {
         ] {
             assert!(names.contains(&t), "missing tool {t}");
         }
-        assert_eq!(names.len(), 35);
+        assert_eq!(names.len(), 36);
         assert!(handle_request("nope", &json!({})).is_none());
     }
 

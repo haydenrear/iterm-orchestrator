@@ -78,6 +78,7 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     pub signals: broadcast::Sender<Signal>,
     cwd_cache: CwdCache,
     swept: Arc<std::sync::atomic::AtomicBool>,
+    pub codex: Arc<std::sync::Mutex<crate::codex::Tracker>>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
@@ -96,6 +97,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             signals: tx,
             cwd_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
         })
     }
 
@@ -265,6 +267,9 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             sessions.iter().map(|s| s.id.clone()).collect();
         let gone: Vec<String> = reg.keys().filter(|k| !live.contains(*k)).cloned().collect();
         for id in gone {
+            if let Ok(mut c) = self.codex.lock() {
+                c.forget(&id);
+            }
             if let Some(p) = reg.remove(&id) {
                 let _ = self
                     .store
@@ -283,6 +288,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             }
         }
 
+        let mut codex_events: Vec<AgentEvent> = Vec::new();
         for s in sessions {
             let is_new = !reg.contains_key(&s.id);
             let entry = reg
@@ -305,6 +311,17 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 }
             }
             entry.provider = detect_provider(&s.name, &info.command);
+            if entry.provider == crate::snapshot::Provider::Codex {
+                if let Some(cwd) = entry.cwd.clone() {
+                    codex_events.extend(self.codex_sync(
+                        &s.id,
+                        &cwd,
+                        info.started,
+                        s.processing,
+                        now,
+                    ));
+                }
+            }
 
             let screen = self.iterm.contents(&s.id).await.unwrap_or_default();
             let fresh = entry.observe(screen, self.classifier.low_entropy_threshold, now);
@@ -368,8 +385,59 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             }
         }
         drop(reg);
+        for ev in codex_events {
+            self.ingest(ev).await;
+        }
         self.sweep_missing().await;
         Ok(())
+    }
+
+    /// Codex tabs have no trusted hooks by default: bind the tab to the thread Codex recorded and
+    /// turn new rollout lines into the same events Claude Code's hooks deliver.
+    fn codex_sync(
+        &self,
+        pane: &str,
+        cwd: &str,
+        started: Option<chrono::DateTime<Utc>>,
+        working: bool,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<AgentEvent> {
+        let Ok(mut tracker) = self.codex.lock() else {
+            return vec![];
+        };
+        let Some((thread, events)) = tracker.sync(pane, cwd, started, working) else {
+            return vec![];
+        };
+        let ev = |event: &str, prompt: Option<String>, message: Option<String>| AgentEvent {
+            at: now,
+            provider: crate::snapshot::Provider::Codex,
+            pane_id: pane.to_string(),
+            event: event.into(),
+            session_id: Some(thread.id.clone()),
+            transcript_path: Some(thread.rollout_path.clone()),
+            cwd: Some(thread.cwd.clone()),
+            tool_name: None,
+            prompt,
+            message,
+        };
+        match events {
+            None => {
+                let how = tracker.bindings.get(pane).map(|b| b.how).unwrap_or("?");
+                let _ = self.store.event(
+                    "codex_bound",
+                    Some(pane),
+                    &format!("{} ({how}) {}", thread.id, thread.title),
+                );
+                vec![ev("SessionStart", None, None)]
+            }
+            Some(evs) => evs
+                .into_iter()
+                .map(|e| match e {
+                    crate::codex::RolloutEvent::Prompt(text) => ev("UserPromptSubmit", text, None),
+                    crate::codex::RolloutEvent::TurnEnd(msg) => ev("Stop", None, msg),
+                })
+                .collect(),
+        }
     }
 
     /// Fold a hook event into the pane it belongs to, and into its session record.

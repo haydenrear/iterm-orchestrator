@@ -32,7 +32,7 @@ pub fn init(dir: &Path) -> Result<()> {
     for d in ["wiki/plugins", "projects", "daily"] {
         std::fs::create_dir_all(dir.join(d))?;
     }
-    let seed: [(&str, &str); 3] = [
+    let seed: [(&str, &str); 5] = [
         (
             "README.md",
             include_str!("../templates/self-improvement/README.md"),
@@ -45,6 +45,14 @@ pub fn init(dir: &Path) -> Result<()> {
             "wiki/index.md",
             "# Wiki index\n\nOne line per page. Maintained by the daily run.\n",
         ),
+        (
+            "wiki/pain-points.md",
+            "# Pain points across projects\n\nProblems seen in more than one project, or in a skill/plugin/method we share. Each: symptom, projects and sessions as evidence, frequency.\n",
+        ),
+        (
+            "wiki/candidates.md",
+            "# Improvement candidates across projects\n\nEach: the change, the pain points it removes, where it lands (which skill, plugin, CLAUDE.md, process), status (proposed -> shared with the user -> issue opened <url> -> done | rejected).\n",
+        ),
     ];
     for (rel, text) in seed {
         let p = dir.join(rel);
@@ -56,6 +64,34 @@ pub fn init(dir: &Path) -> Result<()> {
         commit(dir, "Initialise self-improvement repository", None);
     }
     Ok(())
+}
+
+/// Create a project's notes directory with its pages, never overwriting the agent's edits.
+pub fn ensure_project(dir: &Path, p: &crate::project::ProjectRecord) -> Result<std::path::PathBuf> {
+    let d = dir.join("projects").join(p.si_dir());
+    std::fs::create_dir_all(&d)?;
+    let repo = p
+        .github
+        .as_ref()
+        .map(|g| g.slug())
+        .unwrap_or_else(|| "(no GitHub remote)".into());
+    let pages = [
+        ("README.md", format!(
+            "# {name}\n\nProject key `{key}` · repository {repo}\nCheckouts: {roots}\n\nWhat the project is, its conventions, who works on it (agents, worktrees). Kept under 60 lines by the agent.\n",
+            name = p.name, key = p.key, roots = p.roots.join(", ")
+        )),
+        ("pain-points.md", "# Pain points\n\nObserved problems in this project, merged not appended. Each: what happens, evidence (session id, date, PR/issue), how often, since when.\n".to_string()),
+        ("candidates.md", "# Improvement candidates\n\nEach: the change, the pain point it removes, status (proposed -> shared with the user -> issue opened <url> -> done | rejected), evidence.\n".to_string()),
+        ("sessions.md", "# Harvested sessions\n\nDated DANGLING / DEFECTS / FRICTION / PROPOSALS from sessions the user closed with a harvest. Last 30 days in full, older ones one line each.\n".to_string()),
+        ("log.md", "# Log\n\nOne dated line per review; fixed pain points are recorded here once when removed.\n".to_string()),
+    ];
+    for (name, text) in pages {
+        let f = d.join(name);
+        if !f.exists() {
+            std::fs::write(&f, text)?;
+        }
+    }
+    Ok(d)
 }
 
 /// Commit everything that changed. Returns the new commit id when there was something to commit.

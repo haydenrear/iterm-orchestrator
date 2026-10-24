@@ -174,6 +174,9 @@ pub fn router<I: Iterm + Clone + 'static>(app: App<I>) -> Router {
         .route("/report", post(report::<I>))
         .route("/self-improvement/commit", post(si_commit::<I>))
         .route("/schedules/:name/run", post(run_schedule::<I>))
+        .route("/disk", get(disk::<I>))
+        .route("/agent/live", get(agent_live::<I>))
+        .route("/agent/attach", post(agent_attach::<I>))
         .with_state(app)
 }
 
@@ -751,6 +754,7 @@ fn project_summary(
         "sessions": by_state, "last_seen": p.last_seen,
         "last_review_at": p.self_improvement.last_review_at,
         "harvest_pending": p.self_improvement.pending, "issues_opened": p.issues.len(),
+        "agent_prs": p.agent_prs.len(), "wiki_dir": format!("self-improvement/projects/{}", p.si_dir()),
     })
 }
 
@@ -844,7 +848,12 @@ async fn register_project<I: Iterm + Clone + 'static>(
         .get_mut(&key)
         .ok_or_else(|| bad("project vanished"))?;
     r.registered = req.registered;
-    let out = serde_json::json!({ "key": r.key, "name": r.name, "registered": r.registered, "roots": r.roots });
+    let wiki = if r.registered {
+        crate::selfimprove::ensure_project(&crate::config::Config::self_improvement_dir(), r).ok()
+    } else {
+        None
+    };
+    let out = serde_json::json!({ "key": r.key, "name": r.name, "registered": r.registered, "roots": r.roots, "wiki": wiki });
     book.save(&key).map_err(internal)?;
     let _ = app.watcher.store.event(
         "project_registered",
@@ -1286,14 +1295,20 @@ async fn spawn<I: Iterm + Clone + 'static>(
     let wt = crate::project::add_worktree(&root, &branch, req.pr)
         .await
         .map_err(internal)?;
+    let task = format!(
+        "{}\n\nIf you open a pull request, label it `{}` (gh pr create --label {}; create the label if the repository lacks it).",
+        req.task.trim(),
+        crate::prs::LABEL,
+        crate::prs::LABEL
+    );
     let provider = if req.provider.is_empty() {
         "claude"
     } else {
         req.provider.as_str()
     };
     let cmd = match provider {
-        "claude" => format!("claude {}", crate::iterm::shell_quote(&req.task)),
-        "codex" => format!("codex {}", crate::iterm::shell_quote(&req.task)),
+        "claude" => format!("claude {}", crate::iterm::shell_quote(&task)),
+        "codex" => format!("codex {}", crate::iterm::shell_quote(&task)),
         other => {
             return Err(bad(format!(
                 "provider must be claude or codex, got {other}"
@@ -1407,6 +1422,45 @@ async fn si_commit<I: Iterm + Clone + 'static>(
         app.cfg.self_improvement.remote.as_deref(),
     );
     Json(serde_json::json!({ "commit": id }))
+}
+
+async fn disk<I: Iterm + Clone + 'static>(State(app): State<App<I>>) -> Json<serde_json::Value> {
+    let projects: Vec<_> = app
+        .watcher
+        .projects
+        .read()
+        .await
+        .map
+        .values()
+        .cloned()
+        .collect();
+    Json(crate::disk::report(&projects).await)
+}
+
+async fn agent_live<I: Iterm + Clone + 'static>(
+    State(_app): State<App<I>>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "live": crate::agent::live_session() }))
+}
+
+/// Take the live agent session over in an iTerm tab (stops the hidden one first), or open a new
+/// interactive one. Remote Control stays on, so the Claude app keeps working too.
+async fn agent_attach<I: Iterm + Clone + 'static>(
+    State(app): State<App<I>>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let live = crate::agent::stop_live().await;
+    let cmd = crate::agent::attach_command(&app.cfg, live.as_ref().map(|l| l.session_id.as_str()))
+        .map_err(internal)?;
+    let home = crate::config::home_dir().to_string_lossy().into_owned();
+    let pane = app
+        .watcher
+        .iterm
+        .open_tab(&home, &cmd, Some("iterm-orchestrator agent"))
+        .await
+        .map_err(internal)?;
+    Ok(Json(
+        serde_json::json!({ "pane": pane, "resumed": live.map(|l| l.name), "command": cmd }),
+    ))
 }
 
 async fn run_schedule<I: Iterm + Clone + 'static>(

@@ -85,19 +85,19 @@ types:
 
 # Action -> code map. Bug attribution names these as Internal.<Action>.
 actions:
-  UserPrompt:    "src/watcher.rs Watcher::ingest (UserPromptSubmit) -> SessionRecord::note_prompt"
+  UserPrompt:    "src/watcher.rs Watcher::ingest (UserPromptSubmit; Claude hook, or a Codex rollout task_started via Watcher::codex_sync) -> SessionRecord::note_prompt"
   QuietPeriod:   "policy.user_quiet_secs elapsing (PaneHistory::user_recently_active)"
   AgentAsks:     "agent puts a permission prompt on screen (environment) [Attention]"
   AgentCloseOut: "agent writes the action's marker to its transcript (environment)"
-  Stop:          "src/watcher.rs Watcher::ingest (Stop) -> note_stop, completion pattern -> Completed + WorkCompleted"
+  Stop:          "src/watcher.rs Watcher::ingest (Stop; Claude hook, or Codex task_complete/turn_aborted via codex_sync) -> note_stop, completion pattern -> Completed + WorkCompleted"
   Poll:          "src/watcher.rs Watcher::poll_once -> Classifier::classify, should_announce -> Engine::attention [Attention]"
   Judge:         "src/invariants.rs Engine::handle -> judge -> act (mode agent: pending on the agenda) -> SessionRecord::set_action"
   AgentResolve:  "orchestrator agent: set_session_action / nudge (src/server.rs nudge -> Watcher::safe_write)"
   PaneClosed:    "src/watcher.rs poll_once (pane gone) -> Watcher::deactivate -> SessionState::Inactive + Signal::SessionInactive"
   SessionEnd:    "src/watcher.rs Watcher::ingest (SessionEnd) -> Watcher::deactivate"
   Decide:        "src/server.rs session_decision -> SessionRecord::decide (+ ProjectRecord.self_improvement.pending)"
-  Harvest:       "src/server.rs session_query (agent::query_session) + session_harvest (refuses a second harvest)"
-  Reopen:        "src/server.rs session_reopen -> Iterm::open_tab; src/recovery.rs replay_relaunch_plan"
+  Harvest:       "src/server.rs session_query (agent::query_session: claude --fork-session | codex exec fork --ephemeral) + session_harvest (refuses a second harvest)"
+  Reopen:        "src/server.rs session_reopen -> Iterm::open_tab (claude --resume <id> | codex resume <id>); src/recovery.rs replay_relaunch_plan"
 
 invariants:
   - InternalInvariant   # TypeOK, UserPrecedence, JudgedOnlyAfterCompletion, SatisfiedMeansMarker, PaneGoneMeansNotLive, ClosedOnlyByDecision, HarvestAtMostOnce

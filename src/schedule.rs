@@ -1,9 +1,11 @@
-//! The always-on agent's clock. `[[schedule]]` entries in config.toml: by default `hourly`
-//! (every hour: `prompts/hourly_check.md`) and `daily` (21:00 local: one fresh
-//! `prompts/project_review.md` run per registered project with activity since its last review,
-//! then `prompts/daily_rundown.md`). The last start of each schedule is kept in the ledger's kv
-//! table, so a restart neither repeats nor skips a run; a daily slot missed while the Mac slept
-//! runs on wake. After every run the daemon commits `self-improvement/`.
+//! The always-on agent's clock. `[[schedule]]` entries in config.toml: by default `check` (every
+//! 3 hours: `prompts/periodic_check.md`) and `daily` (21:00 local: `prompts/daily_rundown.md`,
+//! which also reviews each registered project; it restarts the `check` clock). One agent session
+//! per run: with `agent.mode = "remote"` it is a Remote Control session the user can continue
+//! from the Claude app, replaced by the next run. `agent.max_runs_per_day` caps the sessions.
+//! The last start of each schedule is kept in the ledger's kv table, so a restart neither repeats
+//! nor skips a run; a daily slot missed while the Mac slept runs on wake. `self-improvement/` is
+//! committed after each run and whenever it has been quiet for two minutes.
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone, Utc};
@@ -58,6 +60,57 @@ fn kv_key(name: &str) -> String {
     format!("schedule:{name}")
 }
 
+/// Scheduled sessions started since local midnight.
+fn runs_today(store: &crate::state::Store) -> usize {
+    let midnight = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap();
+    store
+        .recent_events(500)
+        .map(|v| {
+            v.iter()
+                .filter(|e| e.kind == "schedule_start")
+                .filter(|e| e.at.with_timezone(&Local).naive_local() >= midnight)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Commit self-improvement/ when nothing in it changed for two minutes (covers sessions the user
+/// continues from the Claude app long after the scheduled run returned).
+fn commit_if_quiet(cfg: &Config) {
+    let dir = Config::self_improvement_dir();
+    let newest = newest_mtime(&dir);
+    if newest
+        .map(|t| t.elapsed().map(|e| e.as_secs() >= 120).unwrap_or(false))
+        .unwrap_or(false)
+    {
+        commit(
+            cfg,
+            &format!("agent notes {}", Local::now().format("%Y-%m-%d %H:%M")),
+        );
+    }
+}
+
+fn newest_mtime(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.file_name().map(|n| n == ".git").unwrap_or(false) {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                if newest.map(|n| m > n).unwrap_or(true) {
+                    newest = Some(m);
+                }
+            }
+        }
+    }
+    newest
+}
+
 pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<I>) {
     let specs: Vec<ScheduleSpec> = cfg
         .schedules
@@ -74,8 +127,13 @@ pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<
         }
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut last_commit_check = std::time::Instant::now();
     loop {
         tick.tick().await;
+        if last_commit_check.elapsed().as_secs() >= 60 {
+            last_commit_check = std::time::Instant::now();
+            commit_if_quiet(&cfg);
+        }
         for spec in &specs {
             let last = watcher
                 .store
@@ -90,6 +148,18 @@ pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<
             }
             // Record the start first: a crash mid-run must not cause a retry storm.
             let _ = watcher.store.set_kv(&kv_key(&spec.name), &now.to_rfc3339());
+            for r in &spec.resets {
+                let _ = watcher.store.set_kv(&kv_key(r), &now.to_rfc3339());
+            }
+            let today = runs_today(&watcher.store);
+            if today >= cfg.agent.max_runs_per_day as usize {
+                let _ = watcher.store.event(
+                    "schedule_skipped",
+                    None,
+                    &format!("{}: {today} runs today (agent.max_runs_per_day)", spec.name),
+                );
+                continue;
+            }
             run_schedule(&cfg, &watcher, spec).await;
         }
     }
@@ -108,7 +178,7 @@ pub async fn run_schedule<I: Iterm + Clone + 'static>(
     let mut summaries = Vec::new();
     if let Some(pp) = &spec.per_project_prompt {
         let template = prompts.get(pp).unwrap_or("").to_string();
-        for (key, answer) in project_reviews(cfg, watcher, &template, &date).await {
+        for (key, answer) in project_reviews(cfg, watcher, &template, &date, spec).await {
             summaries.push(format!("### {key}\n{answer}"));
         }
     }
@@ -120,18 +190,33 @@ pub async fn run_schedule<I: Iterm + Clone + 'static>(
             (
                 "project_summaries",
                 &if summaries.is_empty() {
-                    "No registered project had activity since its last review.".to_string()
+                    "No per-project review runs (see the project list below).".to_string()
                 } else {
                     summaries.join("\n\n")
                 },
             ),
+            ("projects_due", &projects_due(watcher).await),
         ],
     );
     let opts = RunOpts {
         label: spec.name.clone(),
+        model: spec.model.clone(),
         ..Default::default()
     };
-    let r = run_once(cfg, &task, spec.timeout_secs, &opts).await;
+    let r = if cfg.agent.mode == "remote" && cfg.agent.provider == "claude" {
+        crate::agent::run_remote(cfg, &task, spec.timeout_secs, &opts).await
+    } else {
+        run_once(cfg, &task, spec.timeout_secs, &opts).await
+    };
+    if let Err(e) = &r {
+        let _ = crate::contact::Contact::new(cfg.contact.clone(), watcher.store.clone())
+            .notify(
+                &format!("schedule-failed:{}", spec.name),
+                &format!("iterm-orchestrator {} run failed", spec.name),
+                &format!("{e:#}"),
+            )
+            .await;
+    }
     log_run(&format!("schedule:{}", spec.name), &spec.prompt, &r);
     commit(
         cfg,
@@ -149,6 +234,33 @@ fn commit(cfg: &Config, message: &str) {
     }
 }
 
+/// The registered projects with activity since their last review, as prompt lines.
+async fn projects_due<I: Iterm + Clone + 'static>(watcher: &Watcher<I>) -> String {
+    let book = watcher.projects.read().await;
+    let lines: Vec<String> = book
+        .sorted()
+        .into_iter()
+        .filter(|p| p.registered)
+        .map(|p| {
+            format!(
+                "- {} (key {}, notes self-improvement/projects/{}/, last review {})",
+                p.name,
+                p.key,
+                p.si_dir(),
+                p.self_improvement
+                    .last_review_at
+                    .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_else(|| "never".into())
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        "(no registered projects)".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Registered projects with sessions or transcripts since their last review, newest first,
 /// each reviewed by a fresh agent. Marks `last_review_at` on success.
 async fn project_reviews<I: Iterm + Clone + 'static>(
@@ -156,6 +268,7 @@ async fn project_reviews<I: Iterm + Clone + 'static>(
     watcher: &Watcher<I>,
     template: &str,
     date: &str,
+    spec: &ScheduleSpec,
 ) -> Vec<(String, String)> {
     let due: Vec<_> = {
         let book = watcher.projects.read().await;
@@ -198,6 +311,7 @@ async fn project_reviews<I: Iterm + Clone + 'static>(
                 ("project", &p.key),
                 ("name", &p.name),
                 ("safe_key", &safe_name(&p.key)),
+                ("wiki_dir", &p.si_dir()),
                 ("date", date),
                 ("since", &since.format("%Y-%m-%d %H:%M UTC").to_string()),
                 ("paths", &paths.join(", ")),
@@ -206,18 +320,9 @@ async fn project_reviews<I: Iterm + Clone + 'static>(
         let opts = RunOpts {
             add_dirs: paths,
             label: format!("project_review:{}", p.key),
+            model: spec.model.clone(),
         };
-        let r = run_once(
-            cfg,
-            &task,
-            cfg.schedules
-                .iter()
-                .find(|s| s.per_project_prompt.is_some())
-                .map(|s| s.timeout_secs)
-                .unwrap_or(1800),
-            &opts,
-        )
-        .await;
+        let r = run_once(cfg, &task, spec.timeout_secs, &opts).await;
         log_run(&format!("project_review:{}", p.key), &p.key, &r);
         match r {
             Ok(answer) => {
@@ -255,17 +360,17 @@ mod tests {
     }
 
     #[test]
-    fn hourly_runs_first_then_every_hour() {
+    fn check_runs_first_then_every_three_hours() {
         let s = ScheduleSpec {
-            name: "hourly".into(),
-            every: Some("1h".into()),
+            name: "check".into(),
+            every: Some("3h".into()),
             prompt: "p".into(),
             ..Default::default()
         };
         let now = local(2026, 10, 24, 10, 0);
         assert!(due(&s, None, now).unwrap());
-        assert!(!due(&s, Some(now - Duration::minutes(59)), now).unwrap());
-        assert!(due(&s, Some(now - Duration::minutes(60)), now).unwrap());
+        assert!(!due(&s, Some(now - Duration::minutes(179)), now).unwrap());
+        assert!(due(&s, Some(now - Duration::minutes(180)), now).unwrap());
     }
 
     #[test]

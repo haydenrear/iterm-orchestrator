@@ -1,0 +1,549 @@
+//! Codex, first class. Codex's TUI is a client of its app-server daemon, so the tab's process
+//! does not hold the rollout open and plugin hooks need per-hook trust; instead the daemon reads
+//! what Codex itself records:
+//!
+//! - the thread index, `~/.codex/state_<n>.sqlite` `threads` (id, rollout path, cwd, title, first
+//!   user message, git branch, created/updated): every Codex conversation, including ones in the
+//!   desktop or IDE app that have no tab;
+//! - the rollout of the thread a tab is showing (`~/.codex/sessions/.../rollout-*-<id>.jsonl`),
+//!   tailed: a user turn becomes `UserPromptSubmit`, a finished or aborted turn becomes `Stop`.
+//!
+//! A tab is matched to a thread by cwd, then by the tab's process start time against the thread's
+//! creation (a tab that started the thread), else by recent activity; a binding moves when the tab
+//! is working, its thread is still, and another candidate in the same cwd is moving (`/resume`).
+//! Without a state database (older Codex, the test container without one) rollouts are found by
+//! walking `sessions/` and reading their `session_meta`.
+
+use chrono::{DateTime, TimeZone, Utc};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CodexThread {
+    pub id: String,
+    pub rollout_path: String,
+    pub cwd: String,
+    pub title: String,
+    pub first_user_message: String,
+    pub git_branch: Option<String>,
+    pub source: String,
+    pub created: DateTime<Utc>,
+    pub updated: DateTime<Utc>,
+}
+
+pub fn codex_home() -> PathBuf {
+    std::env::var("ITERM_ORCHESTRATOR_CODEX_HOME")
+        .or_else(|_| std::env::var("CODEX_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".codex"))
+}
+
+/// The newest `state_<n>.sqlite` in the Codex home.
+pub fn state_db(home: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u32, PathBuf)> = None;
+    for e in std::fs::read_dir(home).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = name
+            .strip_prefix("state_")
+            .and_then(|r| r.strip_suffix(".sqlite"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if best.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
+            best = Some((n, e.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn ms(v: i64) -> DateTime<Utc> {
+    // Columns hold seconds or milliseconds depending on the version.
+    let v = if v > 100_000_000_000 { v } else { v * 1000 };
+    Utc.timestamp_millis_opt(v)
+        .single()
+        .unwrap_or_else(Utc::now)
+}
+
+/// User threads (not sub-agents, reviews or archived) updated since `since`, newest first.
+pub fn user_threads(home: &Path, since: DateTime<Utc>) -> Vec<CodexThread> {
+    match state_db(home) {
+        Some(db) => threads_from_db(&db, since).unwrap_or_else(|e| {
+            tracing::debug!("codex state db {}: {e:#}", db.display());
+            threads_from_rollouts(home, since)
+        }),
+        None => threads_from_rollouts(home, since),
+    }
+}
+
+fn threads_from_db(db: &Path, since: DateTime<Utc>) -> anyhow::Result<Vec<CodexThread>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))?;
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('threads')")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let has = |c: &str| cols.iter().any(|x| x == c);
+    let pick = |c: &str, fallback: &str| {
+        if has(c) {
+            c.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    let mut filters = vec!["1=1".to_string()];
+    if has("archived") {
+        filters.push("archived = 0".into());
+    }
+    if has("agent_path") {
+        filters.push("agent_path IS NULL".into());
+    }
+    if has("thread_source") {
+        filters.push("(thread_source IS NULL OR thread_source = 'user')".into());
+    }
+    let sql = format!(
+        "SELECT id, rollout_path, cwd, {title}, {first}, {branch}, {source}, {created}, {updated} FROM threads WHERE {f} ORDER BY {updated} DESC LIMIT 500",
+        title = pick("title", "''"),
+        first = pick("first_user_message", "''"),
+        branch = pick("git_branch", "NULL"),
+        source = pick("source", "''"),
+        created = pick("created_at_ms", "created_at"),
+        updated = pick("updated_at_ms", "updated_at"),
+        f = filters.join(" AND "),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok(CodexThread {
+            id: r.get(0)?,
+            rollout_path: r.get(1)?,
+            cwd: r.get(2)?,
+            title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            first_user_message: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            git_branch: r.get(5)?,
+            source: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            created: ms(r.get::<_, Option<i64>>(7)?.unwrap_or(0)),
+            updated: ms(r.get::<_, Option<i64>>(8)?.unwrap_or(0)),
+        })
+    })?;
+    Ok(rows
+        .filter_map(Result::ok)
+        .filter(|t| t.updated >= since)
+        .collect())
+}
+
+fn threads_from_rollouts(home: &Path, since: DateTime<Utc>) -> Vec<CodexThread> {
+    let mut out = Vec::new();
+    let mut stack = vec![(home.join("sessions"), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && depth < 4 {
+                stack.push((p, depth + 1));
+                continue;
+            }
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
+            let updated: DateTime<Utc> = meta
+                .modified()
+                .map(Into::into)
+                .unwrap_or_else(|_| Utc::now());
+            if updated < since {
+                continue;
+            }
+            if let Some(t) = thread_from_meta(&p, updated) {
+                out.push(t);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out
+}
+
+fn thread_from_meta(path: &Path, updated: DateTime<Utc>) -> Option<CodexThread> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).ok()?;
+    let line = std::io::BufReader::new(f).lines().next()?.ok()?;
+    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let p = v.get("payload")?;
+    let id = p.get("id")?.as_str()?.to_string();
+    if let Some(sid) = p.get("session_id").and_then(|x| x.as_str()) {
+        if sid != id {
+            return None; // a sub-thread (review, spawned agent)
+        }
+    }
+    if p.get("thread_source")
+        .and_then(|x| x.as_str())
+        .map(|s| s != "user")
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let created = p
+        .get("timestamp")
+        .and_then(|x| x.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or(updated);
+    Some(CodexThread {
+        id,
+        rollout_path: path.to_string_lossy().into_owned(),
+        cwd: p.get("cwd")?.as_str()?.to_string(),
+        title: String::new(),
+        first_user_message: String::new(),
+        git_branch: None,
+        source: p
+            .get("source")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        created,
+        updated,
+    })
+}
+
+// ---- matching tabs to threads -------------------------------------------------------------
+
+/// Pick the thread a Codex tab is showing. `taken`: threads bound to other tabs.
+pub fn choose_thread<'a>(
+    cwd: &str,
+    proc_started: Option<DateTime<Utc>>,
+    threads: &'a [CodexThread],
+    taken: &[String],
+) -> Option<(&'a CodexThread, &'static str)> {
+    let cands: Vec<&CodexThread> = threads
+        .iter()
+        .filter(|t| t.cwd.trim_end_matches('/') == cwd.trim_end_matches('/'))
+        .filter(|t| !taken.contains(&t.id))
+        .collect();
+    if let Some(start) = proc_started {
+        let tol = chrono::Duration::minutes(10);
+        if let Some(t) = cands
+            .iter()
+            .filter(|t| (t.created - start).abs() <= tol)
+            .min_by_key(|t| (t.created - start).abs())
+        {
+            return Some((t, "started"));
+        }
+    }
+    cands
+        .into_iter()
+        .max_by_key(|t| t.updated)
+        .map(|t| (t, "recent"))
+}
+
+// ---- reading rollouts ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RolloutEvent {
+    /// A user turn started (with the user's text when the rollout carries it).
+    Prompt(Option<String>),
+    /// A turn finished (`task_complete`) or was interrupted (`turn_aborted`), with the last
+    /// agent message when present.
+    TurnEnd(Option<String>),
+}
+
+/// Events in one rollout line.
+pub fn parse_line(line: &str) -> Option<RolloutEvent> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let p = v.get("payload")?;
+    match (
+        v.get("type")?.as_str()?,
+        p.get("type").and_then(|x| x.as_str()),
+    ) {
+        ("event_msg", Some("task_started")) => {
+            let trigger = p
+                .pointer("/turn_attribution/turn_trigger")
+                .and_then(|x| x.as_str());
+            matches!(trigger, Some("user") | None).then_some(RolloutEvent::Prompt(None))
+        }
+        ("event_msg", Some("user_message")) => Some(RolloutEvent::Prompt(
+            p.get("message").and_then(|x| x.as_str()).map(String::from),
+        )),
+        ("event_msg", Some("task_complete")) => Some(RolloutEvent::TurnEnd(
+            p.get("last_agent_message")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+        )),
+        ("event_msg", Some("turn_aborted")) => Some(RolloutEvent::TurnEnd(None)),
+        _ => None,
+    }
+}
+
+/// Read complete lines appended since `offset`. Returns the lines and the new offset (just past
+/// the last newline). A first read (`offset == None`) starts near the end and skips history.
+pub fn read_new(path: &str, offset: Option<u64>) -> (Vec<String>, u64) {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (vec![], offset.unwrap_or(0));
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = match offset {
+        Some(o) if o <= len => o,
+        _ => return (vec![], len), // first attach, or the file was replaced: start at the end
+    };
+    let cap = 8 << 20; // never read more than 8 MiB per poll
+    let from = start.max(len.saturating_sub(cap));
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return (vec![], start);
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return (vec![], start);
+    }
+    let Some(last_nl) = buf.iter().rposition(|b| *b == b'\n') else {
+        return (vec![], start);
+    };
+    let text = String::from_utf8_lossy(&buf[..=last_nl]);
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    if from > start {
+        lines.remove(0); // partial line after a capped seek
+    }
+    (lines, from + last_nl as u64 + 1)
+}
+
+/// Where a tab's binding stands.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub thread: CodexThread,
+    pub how: &'static str,
+    pub offset: u64,
+}
+
+/// Per-tab Codex state kept by the watcher.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    pub bindings: HashMap<String, Binding>,
+    threads: Vec<CodexThread>,
+    refreshed: Option<std::time::Instant>,
+}
+
+impl Tracker {
+    /// The thread index, refreshed at most every 10 s.
+    pub fn threads(&mut self) -> &[CodexThread] {
+        if self
+            .refreshed
+            .map(|t| t.elapsed().as_secs() >= 10)
+            .unwrap_or(true)
+        {
+            self.threads = user_threads(&codex_home(), Utc::now() - chrono::Duration::days(30));
+            self.refreshed = Some(std::time::Instant::now());
+        }
+        &self.threads
+    }
+
+    /// Bind (or re-bind) a Codex tab and return the events since the last call. A new binding
+    /// returns `None` for the events and the caller announces it as a SessionStart.
+    pub fn sync(
+        &mut self,
+        pane: &str,
+        cwd: &str,
+        proc_started: Option<DateTime<Utc>>,
+        working: bool,
+    ) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
+        let taken: Vec<String> = self
+            .bindings
+            .iter()
+            .filter(|(p, _)| p.as_str() != pane)
+            .map(|(_, b)| b.thread.id.clone())
+            .collect();
+        let threads = self.threads().to_vec();
+        let current = self.bindings.get(pane).cloned();
+        let rebind = match &current {
+            None => true,
+            Some(b) if b.thread.cwd != cwd => true,
+            // Working, its thread still for a minute, another same-cwd thread moving: /resume.
+            Some(b) => {
+                let now = Utc::now();
+                let fresh = threads
+                    .iter()
+                    .find(|t| t.id == b.thread.id)
+                    .map(|t| t.updated)
+                    .unwrap_or(b.thread.updated);
+                working
+                    && now - fresh > chrono::Duration::seconds(60)
+                    && threads.iter().any(|t| {
+                        t.id != b.thread.id
+                            && t.cwd == cwd
+                            && !taken.contains(&t.id)
+                            && now - t.updated < chrono::Duration::seconds(30)
+                    })
+            }
+        };
+        if rebind {
+            let (t, how) = choose_thread(cwd, proc_started, &threads, &taken)?;
+            if current
+                .as_ref()
+                .map(|b| b.thread.id == t.id)
+                .unwrap_or(false)
+            {
+                return self.events(pane);
+            }
+            let (_, offset) = read_new(&t.rollout_path, None);
+            self.bindings.insert(
+                pane.to_string(),
+                Binding {
+                    thread: t.clone(),
+                    how,
+                    offset,
+                },
+            );
+            return Some((t.clone(), None));
+        }
+        self.events(pane)
+    }
+
+    fn events(&mut self, pane: &str) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
+        let b = self.bindings.get_mut(pane)?;
+        let (lines, offset) = read_new(&b.thread.rollout_path, Some(b.offset));
+        b.offset = offset;
+        let evs: Vec<RolloutEvent> = lines.iter().filter_map(|l| parse_line(l)).collect();
+        Some((b.thread.clone(), Some(evs)))
+    }
+
+    pub fn forget(&mut self, pane: &str) {
+        self.bindings.remove(pane);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, cwd: &str, created_min_ago: i64, updated_min_ago: i64) -> CodexThread {
+        let now = Utc::now();
+        CodexThread {
+            id: id.into(),
+            rollout_path: format!("/r/{id}.jsonl"),
+            cwd: cwd.into(),
+            title: String::new(),
+            first_user_message: String::new(),
+            git_branch: None,
+            source: "cli".into(),
+            created: now - chrono::Duration::minutes(created_min_ago),
+            updated: now - chrono::Duration::minutes(updated_min_ago),
+        }
+    }
+
+    #[test]
+    fn matches_by_start_time_then_recency_and_respects_taken() {
+        let ts = vec![
+            thread("old", "/w/app", 6000, 1),
+            thread("mine", "/w/app", 300, 30),
+            thread("other", "/w/lib", 300, 0),
+        ];
+        let started = Some(Utc::now() - chrono::Duration::minutes(302));
+        assert_eq!(
+            choose_thread("/w/app", started, &ts, &[]).map(|(t, h)| (t.id.as_str(), h)),
+            Some(("mine", "started"))
+        );
+        assert_eq!(
+            choose_thread("/w/app", None, &ts, &[]).map(|(t, h)| (t.id.as_str(), h)),
+            Some(("old", "recent"))
+        );
+        assert_eq!(
+            choose_thread("/w/app", None, &ts, &["old".into()])
+                .unwrap()
+                .0
+                .id,
+            "mine"
+        );
+        assert!(choose_thread("/w/none", None, &ts, &[]).is_none());
+    }
+
+    #[test]
+    fn parses_turns_and_skips_review_turns() {
+        let started_user = r#"{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"user"}}}"#;
+        let started_review = r#"{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"guardian_review"}}}"#;
+        let done = r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"PR #20 merged. Closes #20"}}"#;
+        let aborted =
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#;
+        assert_eq!(parse_line(started_user), Some(RolloutEvent::Prompt(None)));
+        assert_eq!(parse_line(started_review), None);
+        assert_eq!(
+            parse_line(done),
+            Some(RolloutEvent::TurnEnd(Some(
+                "PR #20 merged. Closes #20".into()
+            )))
+        );
+        assert_eq!(parse_line(aborted), Some(RolloutEvent::TurnEnd(None)));
+        assert_eq!(parse_line("not json"), None);
+    }
+
+    #[test]
+    fn tails_only_new_complete_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("r.jsonl");
+        std::fs::write(&p, "old1\nold2\n").unwrap();
+        let ps = p.to_string_lossy().to_string();
+        let (first, off) = read_new(&ps, None);
+        assert!(first.is_empty(), "history is not replayed");
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "new1\npart").unwrap();
+        let (lines, off2) = read_new(&ps, Some(off));
+        assert_eq!(lines, vec!["new1".to_string()]);
+        writeln!(f, "ial").unwrap();
+        let (lines, _) = read_new(&ps, Some(off2));
+        assert_eq!(lines, vec!["partial".to_string()]);
+    }
+
+    #[test]
+    fn reads_threads_from_a_state_db_and_falls_back_to_rollouts() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("state_5.sqlite");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, title TEXT, first_user_message TEXT, git_branch TEXT, source TEXT,
+               created_at INTEGER, updated_at INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, agent_path TEXT, thread_source TEXT);",
+        )
+        .unwrap();
+        let now = Utc::now().timestamp_millis();
+        for (id, agent, src) in [
+            ("t-user", None::<&str>, "user"),
+            ("t-sub", Some("/root/x"), "user"),
+            ("t-review", None, "guardian"),
+        ] {
+            c.execute(
+                "INSERT INTO threads VALUES (?1, '/r/x.jsonl', '/w/app', 'Fix login', 'fix the login test', 'main', 'cli', 0, 0, ?2, ?2, 0, ?3, ?4)",
+                rusqlite::params![id, now, agent, src],
+            )
+            .unwrap();
+        }
+        drop(c);
+        let ts = user_threads(d.path(), Utc::now() - chrono::Duration::days(1));
+        assert_eq!(
+            ts.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t-user"]
+        );
+        assert_eq!(ts[0].title, "Fix login");
+
+        let e = tempfile::tempdir().unwrap();
+        let day = e.path().join("sessions/2026/10/24");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-a-main.jsonl"), r#"{"type":"session_meta","payload":{"id":"main","session_id":"main","cwd":"/w/app","thread_source":"user","timestamp":"2026-10-24T10:00:00Z"}}"#.to_string() + "\n").unwrap();
+        std::fs::write(
+            day.join("rollout-b-sub.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"sub","session_id":"main","cwd":"/w/app"}}"#
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let ts = user_threads(e.path(), Utc::now() - chrono::Duration::days(1));
+        assert_eq!(
+            ts.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["main"]
+        );
+    }
+}

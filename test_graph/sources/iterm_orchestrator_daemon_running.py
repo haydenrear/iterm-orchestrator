@@ -32,7 +32,7 @@ def main(ctx):
     return t.finish(NodeResult, SPEC.id, {
         "status_answers": isinstance(health, dict) and "panes" in health,
         "home_has_actions": "self_improvement.toml" in layout,
-        "home_has_prompts": all(p in layout for p in ("hourly_check.md", "daily_rundown.md", "project_review.md", "self_improvement_query.md")),
+        "home_has_prompts": all(p in layout for p in ("periodic_check.md", "daily_rundown.md", "project_review.md", "self_improvement_query.md")),
         "home_has_closure_action": "closure.toml" in layout,
         "self_improvement_is_a_git_repo": "Initialise self-improvement repository" in si_log,
         "home_has_agent_instructions": "CLAUDE.md" in layout,

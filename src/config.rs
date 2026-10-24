@@ -64,6 +64,10 @@ pub struct ScheduleSpec {
     pub per_project_prompt: Option<String>,
     pub timeout_secs: u64,
     pub enabled: bool,
+    /// Model for this schedule's runs (else `agent.model`, else the provider's default).
+    pub model: Option<String>,
+    /// Schedules whose clock restarts when this one runs (the daily run covers the 3-hourly check).
+    pub resets: Vec<String>,
 }
 
 impl Default for ScheduleSpec {
@@ -76,25 +80,29 @@ impl Default for ScheduleSpec {
             per_project_prompt: None,
             timeout_secs: 900,
             enabled: true,
+            model: None,
+            resets: vec![],
         }
     }
 }
 
+/// One agent session every three hours, and one at 21:00 that also does the per-project
+/// reviews (`per_project_prompt` would instead fan out one extra headless run per project).
 pub fn default_schedules() -> Vec<ScheduleSpec> {
     vec![
         ScheduleSpec {
-            name: "hourly".into(),
-            every: Some("1h".into()),
-            prompt: "hourly_check".into(),
-            timeout_secs: 900,
+            name: "check".into(),
+            every: Some("3h".into()),
+            prompt: "periodic_check".into(),
+            timeout_secs: 1200,
             ..Default::default()
         },
         ScheduleSpec {
             name: "daily".into(),
             at: Some("21:00".into()),
             prompt: "daily_rundown".into(),
-            per_project_prompt: Some("project_review".into()),
-            timeout_secs: 1800,
+            timeout_secs: 2400,
+            resets: vec!["check".into()],
             ..Default::default()
         },
     ]
@@ -169,12 +177,25 @@ pub struct AgentConfig {
     /// `claude`, `codex`, or `command` (run `command` with the task on stdin; used by tests).
     pub provider: String,
     pub model: Option<String>,
+    /// How scheduled runs start. `remote`: an interactive Claude Code session with Remote Control,
+    /// in a hidden terminal, that you can continue from the Claude app or claude.ai/code; the next
+    /// run stops it. `headless`: `claude -p`, one shot, nothing to continue.
+    pub mode: String,
+    /// `--permission-mode` for agent sessions (`auto`: Claude Code's classifier decides each tool
+    /// call; reads and writes across every tracked project are in scope).
+    pub permission_mode: String,
+    /// `--effort` for agent sessions (low, medium, high, xhigh, max); empty = the CLI default.
+    pub effort: String,
+    /// Budget guards: scheduled sessions per day, and the spend cap of one headless run.
+    pub max_runs_per_day: u32,
+    pub max_budget_usd_per_run: f64,
     /// The interactive `iterm-orchestrator agent` resumes one persistent session. Scheduled runs
     /// always start fresh; their memory is the files under ~/.iterm-orchestrator.
     pub persistent_session: bool,
     pub timeout_secs: u64,
-    /// Tools a headless run may use besides the iterm-orchestrator MCP tools. File edits are
-    /// confined to ~/.iterm-orchestrator (the agent's working directory).
+    /// Tools pre-approved besides the iterm-orchestrator MCP tools; anything else goes through
+    /// `permission_mode`. Every tracked project, Claude Code transcripts and Codex sessions are
+    /// passed as --add-dir.
     pub allowed_tools: Vec<String>,
     /// For `provider = "command"`.
     pub command: Vec<String>,
@@ -357,6 +378,11 @@ impl Default for AgentConfig {
         Self {
             provider: "claude".into(),
             model: None,
+            mode: "remote".into(),
+            permission_mode: "auto".into(),
+            effort: "medium".into(),
+            max_runs_per_day: 10,
+            max_budget_usd_per_run: 5.0,
             persistent_session: true,
             timeout_secs: 900,
             allowed_tools: ["Read", "Glob", "Grep", "Edit", "Write"]
@@ -451,8 +477,8 @@ pub const DEFAULT_PROMPTS: &[(&str, &str)] = &[
     // Given to the orchestrator agent.
     ("closure", include_str!("../templates/prompts/closure.md")),
     (
-        "hourly_check",
-        include_str!("../templates/prompts/hourly_check.md"),
+        "periodic_check",
+        include_str!("../templates/prompts/periodic_check.md"),
     ),
     (
         "daily_rundown",
@@ -717,7 +743,9 @@ mod tests {
         assert!(text.contains("[[schedule]]"));
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.schedules, default_schedules());
+        assert_eq!(back.schedules[0].every.as_deref(), Some("3h"));
         assert_eq!(back.schedules[1].at.as_deref(), Some("21:00"));
+        assert_eq!(back.schedules[1].resets, vec!["check".to_string()]);
     }
 
     #[test]

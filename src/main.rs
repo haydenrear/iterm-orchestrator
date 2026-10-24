@@ -2,8 +2,10 @@ mod agenda;
 mod agent;
 mod brain;
 mod client;
+mod codex;
 mod config;
 mod contact;
+mod disk;
 mod github;
 mod hooks;
 mod install;
@@ -11,6 +13,7 @@ mod invariants;
 mod iterm;
 mod mcp;
 mod project;
+mod prs;
 mod recovery;
 mod reminders;
 mod schedule;
@@ -60,7 +63,7 @@ enum Cmd {
         /// Headless one-shot run instead of an interactive session.
         #[arg(long)]
         once: bool,
-        /// The task for a one-shot run (default: the hourly_check prompt).
+        /// The task for a one-shot run (default: the periodic_check prompt).
         #[arg(long)]
         task: Option<String>,
         /// Start a new agent session instead of resuming the persistent one.
@@ -97,8 +100,14 @@ enum Cmd {
     },
     /// A synopsis of what is happening across the terminals, from the agent.
     Synopsis,
-    /// Run a schedule now (hourly, daily) in the daemon.
+    /// Run a schedule now (check, daily) in the daemon.
     Run { schedule: String },
+    /// Take the live agent session over in an iTerm tab (or start one). Remote Control stays on.
+    Attach,
+    /// Check that everything the always-on agent needs is in place.
+    Doctor,
+    /// Disk usage and the largest agent leftovers (what the 3-hourly check recommends from).
+    Disk,
     /// Show every pane, its state, open findings and pending reminders.
     Status {
         #[arg(long)]
@@ -163,8 +172,17 @@ enum Cmd {
         #[arg(long)]
         load: bool,
     },
-    /// Print the config path and current config.
-    Config,
+    /// Print the config path and current config; `config set <dotted.key> <value>` changes one value
+    /// (e.g. `config set agent.model claude-sonnet-5-5`; scheduled runs pick it up next run).
+    Config {
+        #[command(subcommand)]
+        cmd: Option<ConfigCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Set { key: String, value: String },
 }
 
 #[derive(Subcommand)]
@@ -198,7 +216,7 @@ async fn main() -> Result<()> {
             let out = if once || task.is_some() {
                 let task = task.unwrap_or_else(|| {
                     config::render(
-                        cfg.prompts.get("hourly_check").unwrap_or("Check."),
+                        cfg.prompts.get("periodic_check").unwrap_or("Check."),
                         &[(
                             "now",
                             &chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -242,11 +260,25 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Config => {
+        Cmd::Config { cmd: None } => {
             println!("# {}", Config::path().display());
             print!("{}", toml::to_string_pretty(&cfg)?);
             Ok(())
         }
+        Cmd::Config {
+            cmd: Some(ConfigCmd::Set { key, value }),
+        } => {
+            let path = Config::path();
+            let mut doc: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
+            set_dotted(&mut doc, &key, &value)?;
+            let text = toml::to_string_pretty(&doc)?;
+            toml::from_str::<Config>(&text)
+                .with_context(|| format!("{key} = {value} does not fit the config"))?;
+            std::fs::write(&path, text)?;
+            println!("{key} = {value}  ({})", path.display());
+            Ok(())
+        }
+        Cmd::Doctor => doctor(&cfg).await,
         Cmd::Install { apply_hooks, load } => install::install(&cfg, apply_hooks, load),
         other => client_cmd(cfg, other).await,
     }
@@ -662,6 +694,43 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Attach => {
+            let r: serde_json::Value = c.post("/agent/attach", &serde_json::json!({})).await?;
+            match r["resumed"].as_str() {
+                Some(name) => println!("took over \"{name}\" in a new iTerm tab"),
+                None => println!("started an agent session in a new iTerm tab"),
+            }
+            Ok(())
+        }
+        Cmd::Disk => {
+            let r: serde_json::Value = c.get("/disk").await?;
+            for v in r["volumes"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "{:<24} {:>3}% used, {} free",
+                    v["mount"].as_str().unwrap_or(""),
+                    v["used_pct"],
+                    human(v["available"].as_u64().unwrap_or(0))
+                );
+            }
+            println!();
+            for i in r["largest"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .take(25)
+            {
+                println!(
+                    "{:>9}  {:<15} {}  {}",
+                    human(i["bytes"].as_u64().unwrap_or(0)),
+                    i["kind"].as_str().unwrap_or(""),
+                    i["path"].as_str().unwrap_or(""),
+                    i["note"].as_str().unwrap_or("")
+                );
+            }
+            println!("\n{}", r["docker_system_df"].as_str().unwrap_or(""));
+            Ok(())
+        }
         Cmd::Run { schedule } => {
             let r: serde_json::Value = c
                 .post(
@@ -683,7 +752,8 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Daemon
-        | Cmd::Config
+        | Cmd::Config { .. }
+        | Cmd::Doctor
         | Cmd::Install { .. }
         | Cmd::Hook { .. }
         | Cmd::Init
@@ -692,6 +762,207 @@ async fn client_cmd(cfg: Config, cmd: Cmd) -> Result<()> {
         | Cmd::Synopsis
         | Cmd::Ensure => unreachable!(),
     }
+}
+
+fn human(b: u64) -> String {
+    let units = ["B", "K", "M", "G", "T"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1}{}", units[i])
+}
+
+/// Set `a.b.c = value` in a TOML document; the value is parsed as TOML, else taken as a string.
+fn set_dotted(doc: &mut toml::Value, key: &str, value: &str) -> Result<()> {
+    let parsed: toml::Value = toml::from_str::<toml::Table>(&format!("v = {value}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .unwrap_or_else(|| toml::Value::String(value.to_string()));
+    let mut cur = doc;
+    let parts: Vec<&str> = key.split('.').collect();
+    for (i, p) in parts.iter().enumerate() {
+        let table = cur
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("{key}: {p} is not a table"))?;
+        if i == parts.len() - 1 {
+            table.insert(p.to_string(), parsed);
+            return Ok(());
+        }
+        cur = table
+            .entry(p.to_string())
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+    }
+    Ok(())
+}
+
+/// Everything the always-on agent needs, checked from the outside.
+async fn doctor(cfg: &Config) -> Result<()> {
+    let ok = |b: bool| if b { "ok  " } else { "FAIL" };
+    let c = client::Client::new(cfg);
+    let status: Option<serde_json::Value> = c.get("/status").await.ok();
+    println!(
+        "{} daemon answering on {}",
+        ok(status.is_some()),
+        cfg.base_url()
+    );
+    let uid = unsafe { install::getuid() };
+    let loaded = std::process::Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{}", install::LAUNCHD_LABEL)])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    println!(
+        "{} launchd agent {} (starts at login)",
+        ok(loaded),
+        install::LAUNCHD_LABEL
+    );
+    let panes = status
+        .as_ref()
+        .and_then(|s| s["panes"].as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    println!(
+        "{} iTerm2 automation: the daemon sees {panes} pane(s){}",
+        ok(panes > 0),
+        if panes == 0 {
+            " (allow the daemon under System Settings > Privacy & Security > Automation)"
+        } else {
+            ""
+        }
+    );
+    let plist = std::fs::read_to_string(
+        dirs::home_dir()
+            .unwrap()
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", install::LAUNCHD_LABEL)),
+    )
+    .unwrap_or_default();
+    let path = plist
+        .split("<key>PATH</key><string>")
+        .nth(1)
+        .and_then(|r| r.split("</string>").next())
+        .unwrap_or("")
+        .to_string();
+    for bin in ["claude", "codex", "gh", "git", "iterm-orchestrator-contact"] {
+        let found = path
+            .split(':')
+            .any(|d| std::path::Path::new(d).join(bin).exists());
+        println!("{} {bin} on the daemon's PATH", ok(found));
+    }
+    let gh = std::process::Command::new("gh")
+        .args(["auth", "status"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    println!("{} gh logged in (PRs, issues, agent labels)", ok(gh));
+    let events: Vec<serde_json::Value> = c.get("/events?limit=500").await.unwrap_or_default();
+    let count = |k: &str| {
+        events
+            .iter()
+            .filter(|e| {
+                e["kind"]
+                    .as_str()
+                    .map(|x| x.starts_with(k))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+    println!(
+        "{} Claude Code hooks: {} hook event(s) recently{}",
+        ok(count("hook:") > 0),
+        count("hook:"),
+        if count("hook:") == 0 {
+            " (restart open Claude sessions to load the plugin)"
+        } else {
+            ""
+        }
+    );
+    let db = codex::state_db(&codex::codex_home());
+    println!(
+        "{} Codex thread index {}; {} tab(s) bound",
+        ok(db.is_some()),
+        db.map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found (falls back to scanning rollouts)".into()),
+        count("codex_bound")
+    );
+    let trusted = std::fs::read_to_string(dirs::home_dir().unwrap().join(".claude.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v["projects"][config::home_dir().to_string_lossy().as_ref()]["hasTrustDialogAccepted"]
+                .as_bool()
+        })
+        .unwrap_or(false);
+    println!(
+        "{} agent folder trusted by Claude Code{}",
+        ok(trusted),
+        if trusted {
+            ""
+        } else {
+            " (run `iterm-orchestrator attach` once and accept the prompt; hidden Remote Control sessions cannot)"
+        }
+    );
+    println!(
+        "     agent: provider {} model {} mode {} permission-mode {} effort {}; {} runs/day max",
+        cfg.agent.provider,
+        cfg.agent.model.as_deref().unwrap_or("(default)"),
+        cfg.agent.mode,
+        cfg.agent.permission_mode,
+        cfg.agent.effort,
+        cfg.agent.max_runs_per_day
+    );
+    for s in &cfg.schedules {
+        println!(
+            "     schedule {}: {} -> prompts/{}.md{}",
+            s.name,
+            s.every
+                .as_deref()
+                .map(|e| format!("every {e}"))
+                .or(s.at.as_deref().map(|a| format!("daily at {a}")))
+                .unwrap_or_default(),
+            s.prompt,
+            s.model
+                .as_deref()
+                .map(|m| format!(" (model {m})"))
+                .unwrap_or_default()
+        );
+    }
+    let live: serde_json::Value = c.get("/agent/live").await.unwrap_or_default();
+    match live["live"]["name"].as_str() {
+        Some(n) => println!("ok   live agent session: \"{n}\" (continue it in the Claude app, or `iterm-orchestrator attach`)"),
+        None => println!("     no live agent session"),
+    }
+    let denials = count("agent_permission_denied");
+    println!(
+        "{} agent permission denials recently: {denials}{}",
+        ok(denials == 0),
+        if denials > 0 {
+            " (see `iterm-orchestrator events`)"
+        } else {
+            ""
+        }
+    );
+    let contact = config::home_dir().join("contact.toml").exists();
+    let gmail = std::process::Command::new("security")
+        .args([
+            "find-generic-password",
+            "-a",
+            "gmail",
+            "-s",
+            "iterm-orchestrator-contact",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    println!(
+        "{} contact: contact.toml {} · Gmail app password in keychain {}",
+        ok(contact && gmail),
+        if contact { "present" } else { "missing" },
+        if gmail { "present" } else { "missing" }
+    );
+    Ok(())
 }
 
 fn urlencode(s: &str) -> String {
@@ -778,6 +1049,13 @@ async fn daemon(cfg: Config) -> Result<()> {
     tasks.spawn(engine.run());
     tasks.spawn(reminders::run(watcher.clone(), contact.clone()));
     tasks.spawn(schedule::run(cfg.clone(), watcher.clone()));
+    tasks.spawn(prs::run(watcher.clone()));
+    {
+        let book = watcher.projects.read().await;
+        for p in book.map.values().filter(|p| p.registered) {
+            let _ = selfimprove::ensure_project(&Config::self_improvement_dir(), p);
+        }
+    }
     tasks.spawn(async move {
         if let Err(e) = server::serve(app).await {
             tracing::error!("server: {e:#}");

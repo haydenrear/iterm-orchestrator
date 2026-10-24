@@ -237,12 +237,33 @@ pub struct TtyInfo {
     pub pid: Option<u32>,
     pub command: String,
     pub cwd: Option<String>,
+    /// When the foreground process started (ties a Codex tab to the thread it created).
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `ps -o etime` (`[[dd-]hh:]mm:ss`) as seconds.
+pub fn parse_etime(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<i64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<i64> = rest
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    let secs = match parts.as_slice() {
+        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m * 60 + s,
+        _ => return None,
+    };
+    Some(days * 86400 + secs)
 }
 
 pub async fn inspect_tty(tty: &str) -> TtyInfo {
     let short = tty.trim_start_matches("/dev/");
     let ps = Command::new("ps")
-        .args(["-t", short, "-o", "pid=,stat=,command="])
+        .args(["-t", short, "-o", "pid=,stat=,etime=,command="])
         .stdin(Stdio::null())
         .output()
         .await;
@@ -251,19 +272,20 @@ pub async fn inspect_tty(tty: &str) -> TtyInfo {
     };
     let text = String::from_utf8_lossy(&ps.stdout);
     // Prefer the foreground process group member (stat contains '+'), else the last process.
-    let mut chosen: Option<(u32, String)> = None;
+    let mut chosen: Option<(u32, String, Option<i64>)> = None;
     for line in text.lines() {
-        let mut parts = line.trim().splitn(3, char::is_whitespace);
+        let mut parts = line.split_whitespace();
         let pid = parts.next().and_then(|p| p.parse::<u32>().ok());
         let stat = parts.next().unwrap_or("");
-        let cmd = parts.next().unwrap_or("").trim().to_string();
+        let etime = parts.next().and_then(parse_etime);
+        let cmd = parts.collect::<Vec<_>>().join(" ");
         if let Some(pid) = pid {
             if stat.contains('+') || chosen.is_none() {
-                chosen = Some((pid, cmd));
+                chosen = Some((pid, cmd, etime));
             }
         }
     }
-    let Some((pid, command)) = chosen else {
+    let Some((pid, command, etime)) = chosen else {
         return TtyInfo::default();
     };
     let cwd = Command::new("lsof")
@@ -282,6 +304,7 @@ pub async fn inspect_tty(tty: &str) -> TtyInfo {
         pid: Some(pid),
         command,
         cwd,
+        started: etime.map(|e| chrono::Utc::now() - chrono::Duration::seconds(e)),
     }
 }
 
@@ -302,6 +325,17 @@ mod tests {
         assert!(s[0].processing && !s[0].at_prompt);
         assert_eq!(s[1].tab, 3);
         assert!(s[1].at_prompt);
+    }
+
+    #[test]
+    fn parses_ps_etime() {
+        assert_eq!(
+            parse_etime("04-06:50:15"),
+            Some(4 * 86400 + 6 * 3600 + 50 * 60 + 15)
+        );
+        assert_eq!(parse_etime("01:02:03"), Some(3723));
+        assert_eq!(parse_etime("05:09"), Some(309));
+        assert_eq!(parse_etime("x"), None);
     }
 
     #[test]
@@ -335,6 +369,8 @@ pub struct FakeSession {
     pub cwd: Option<String>,
     pub command: String,
     pub screen: String,
+    #[serde(default)]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl FakeIterm {
@@ -434,6 +470,7 @@ impl Iterm for FakeIterm {
         TtyInfo {
             pid: None,
             command: f.as_ref().map(|f| f.command.clone()).unwrap_or_default(),
+            started: f.as_ref().and_then(|f| f.started_at),
             cwd: f.and_then(|f| f.cwd),
         }
     }

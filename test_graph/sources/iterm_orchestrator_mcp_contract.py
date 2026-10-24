@@ -37,6 +37,7 @@ def main(ctx):
             "prompt_text": "Check that the session updated the docs it touched."}}},
         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "list_actions", "arguments": {}}},
         {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "agenda", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "disk_report", "arguments": {}}},
     ]
     out = t.dexec("iterm-orchestrator mcp", input="".join(json.dumps(r) + "\n" for r in reqs))
     by_id = {m["id"]: m for m in map(json.loads, out.splitlines()) if "id" in m}
@@ -46,13 +47,14 @@ def main(ctx):
     layout = t.dexec("ls /iterm-orchestrator/actions /iterm-orchestrator/prompts")
     return t.finish(NodeResult, SPEC.id, {
         "initialize_names_server": by_id[1]["result"]["serverInfo"]["name"] == "iterm-orchestrator",
-        "no_reply_to_notification": len(by_id) == 8,
+        "no_reply_to_notification": len(by_id) == 9,
         "core_tools_listed": {"list_sessions", "get_session", "read_transcript", "nudge", "set_session_action", "write_memory"} <= tools,
         "orchestrator_tools_listed": {"agenda", "list_projects", "project_transcripts", "decide_session", "reopen_session",
                                       "query_session", "record_harvest", "spawn_agent", "open_issue", "register_action", "send_report"} <= tools,
         "register_action_writes_files": "docs_check.toml" in layout and "docs_check.md" in layout,
         "registered_action_listed": "docs_check" in by_id[7]["result"]["content"][0]["text"],
         "agenda_tool_answers": not by_id[8]["result"]["isError"],
+        "disk_report_answers": not by_id[9]["result"]["isError"] and "volumes" in by_id[9]["result"]["content"][0]["text"],
         "get_session_reads_daemon": sid in session_text and not by_id[3]["result"]["isError"],
         "read_transcript_returns_last_turn": "Closes #12" in transcript_text,
         "unknown_tool_is_error": by_id[5]["result"]["isError"] is True,

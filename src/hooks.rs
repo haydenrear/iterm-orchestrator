@@ -43,13 +43,19 @@ impl AgentEvent {
             .or_else(|| s("event"))
             .or_else(|| s("type"))
             .unwrap_or_else(|| "unknown".into());
+        let transcript_path = s("transcript_path");
+        // Codex runs the same plugin hooks; its transcripts are rollouts under ~/.codex.
+        let provider = match &transcript_path {
+            Some(t) if t.contains("/.codex/") || t.contains("/rollout-") => Provider::Codex,
+            _ => Provider::parse(&env.provider),
+        };
         AgentEvent {
             at: now,
-            provider: Provider::parse(&env.provider),
+            provider,
             pane_id: normalize_pane_id(&env.pane),
             event,
             session_id: s("session_id").or_else(|| s("sessionId")),
-            transcript_path: s("transcript_path"),
+            transcript_path,
             cwd: s("cwd"),
             tool_name: s("tool_name"),
             prompt: s("prompt").or_else(|| s("user_prompt")),
@@ -72,6 +78,62 @@ impl AgentEvent {
     }
 }
 
+/// (role, text) of one transcript line: Claude Code (`type: user|assistant`, `message.content`) or
+/// a Codex rollout (`response_item` messages; `task_complete.last_agent_message`).
+pub fn line_turn(v: &serde_json::Value, with_tools: bool) -> Option<(String, String)> {
+    let text_of = |content: &serde_json::Value, tools: bool| -> Vec<String> {
+        match content {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|i| match i.get("type").and_then(|t| t.as_str()) {
+                    Some("text") | Some("input_text") | Some("output_text") => {
+                        i.get("text").and_then(|t| t.as_str()).map(String::from)
+                    }
+                    Some("tool_use") if tools => Some(format!(
+                        "[tool_use {}]",
+                        i.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+                    )),
+                    Some("tool_result") if tools => Some("[tool_result]".into()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        }
+    };
+    let (role, texts) = match v.get("type").and_then(|t| t.as_str())? {
+        r @ ("assistant" | "user") => (
+            r.to_string(),
+            text_of(v.pointer("/message/content")?, with_tools),
+        ),
+        "response_item" => {
+            let p = v.get("payload")?;
+            match (
+                p.get("type").and_then(|t| t.as_str()),
+                p.get("role").and_then(|r| r.as_str()),
+            ) {
+                (Some("message"), Some(r @ ("assistant" | "user"))) => {
+                    (r.to_string(), text_of(p.get("content")?, with_tools))
+                }
+                (Some("custom_tool_call") | Some("function_call"), _) if with_tools => (
+                    "assistant".into(),
+                    vec![format!(
+                        "[tool_use {}]",
+                        p.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+                    )],
+                ),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let texts: Vec<String> = texts
+        .into_iter()
+        .filter(|t| !t.trim().is_empty() && !t.starts_with("<environment_context"))
+        .collect();
+    (!texts.is_empty()).then(|| (role, texts.join("\n")))
+}
+
 /// Last assistant text in a Claude Code JSONL transcript. Reads only the tail of the file.
 pub fn last_assistant_message(path: &str, max_bytes: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -86,23 +148,20 @@ pub fn last_assistant_message(path: &str, max_bytes: u64) -> Option<String> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+        if let Some(m) = v
+            .pointer("/payload/last_agent_message")
+            .and_then(|m| m.as_str())
+            .filter(|_| {
+                v.pointer("/payload/type").and_then(|t| t.as_str()) == Some("task_complete")
+            })
+        {
+            last = Some(m.to_string());
             continue;
         }
-        let Some(content) = v.pointer("/message/content") else {
-            continue;
-        };
-        let text: Vec<String> = match content {
-            serde_json::Value::String(s) => vec![s.clone()],
-            serde_json::Value::Array(items) => items
-                .iter()
-                .filter(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .filter_map(|i| i.get("text").and_then(|t| t.as_str()).map(String::from))
-                .collect(),
-            _ => vec![],
-        };
-        if !text.is_empty() {
-            last = Some(text.join("\n"));
+        if let Some((role, text)) = line_turn(&v, false) {
+            if role == "assistant" {
+                last = Some(text);
+            }
         }
     }
     last
@@ -130,34 +189,9 @@ pub fn transcript_turns(path: &str, turns: usize, max_bytes: u64) -> Vec<(String
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let role = match v.get("type").and_then(|t| t.as_str()) {
-            Some("assistant") => "assistant",
-            Some("user") => "user",
-            _ => continue,
-        };
-        let Some(content) = v.pointer("/message/content") else {
-            continue;
-        };
-        let text: Vec<String> = match content {
-            serde_json::Value::String(s) => vec![s.clone()],
-            serde_json::Value::Array(items) => items
-                .iter()
-                .filter_map(|i| match i.get("type").and_then(|t| t.as_str()) {
-                    Some("text") => i.get("text").and_then(|t| t.as_str()).map(String::from),
-                    Some("tool_use") => Some(format!(
-                        "[tool_use {}]",
-                        i.get("name").and_then(|n| n.as_str()).unwrap_or("?")
-                    )),
-                    Some("tool_result") => Some("[tool_result]".into()),
-                    _ => None,
-                })
-                .collect(),
-            _ => vec![],
-        };
-        if text.is_empty() {
-            continue;
+        if let Some(turn) = line_turn(&v, true) {
+            out.push(turn);
         }
-        out.push((role.into(), text.join("\n")));
     }
     let keep = out.len().saturating_sub(turns);
     out.drain(..keep);
@@ -213,6 +247,39 @@ mod tests {
         assert_eq!(ev.pane_id, "X");
         assert_eq!(ev.cwd.as_deref(), Some("/repo"));
         assert_eq!(ev.provider, Provider::Claude);
+    }
+
+    #[test]
+    fn reads_codex_rollouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rollout-x.jsonl");
+        std::fs::write(&p, [
+            r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system stuff"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the login test"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"gh pr create"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Opened PR #20"}]}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"PR #20 open. Closes #20"}}"#,
+        ].join("\n") + "\n").unwrap();
+        let s = p.to_string_lossy().to_string();
+        assert_eq!(
+            last_assistant_message(&s, 1 << 20).as_deref(),
+            Some("PR #20 open. Closes #20")
+        );
+        let turns = transcript_turns(&s, 10, 1 << 20);
+        assert_eq!(
+            turns.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+            vec!["user", "assistant", "assistant"]
+        );
+        assert_eq!(turns[0].1, "fix the login test");
+        let env = HookEnvelope {
+            provider: "claude".into(),
+            pane: "X".into(),
+            payload: serde_json::json!({"hook_event_name": "Stop", "transcript_path": s}),
+        };
+        assert_eq!(
+            AgentEvent::from_envelope(&env, Utc::now()).provider,
+            Provider::Codex
+        );
     }
 
     #[test]

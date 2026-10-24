@@ -110,6 +110,40 @@ catch:
       - "test_graph iterm-orchestrator.projects.deduped sibling_slug_excluded"
     skill_change: none
 
+  # ---- 2026-10-24 (second round): Codex, agent PRs, permissions, Remote Control ----
+  - id: ITO-DF-11
+    summary: "Codex sessions were tracked from the screen only: no session id, stops, completion, transcript, reopen by id or harvest, although the user runs Codex as much as Claude."
+    anchor: Internal.Stop
+    channel: requirements-review
+    channel_note: "the user asked why Codex was not first class; Codex's TUI is an app-server client, so the tab process does not hold the rollout and plugin hooks need per-hook trust"
+    area: "provider coverage (hooks were the only event source)"
+    fixed_by: "src/codex.rs (thread index + rollout tailing) wired through Watcher::codex_sync into Watcher::ingest"
+    pinned_by:
+      - "test_graph iterm-orchestrator.codex.tracked"
+      - "src/codex.rs tests (matching, parsing, tailing, state db)"
+    skill_change: none
+
+  - id: ITO-DF-12
+    summary: "Headless agent runs could edit project repositories although the flags meant to confine edits to ~/.iterm-orchestrator: the user's global permission defaultMode (auto) approved them."
+    anchor: UNMODELED/agent-permissions
+    channel: operator-running-own-instrument
+    channel_note: "a claude -p probe wrote into a directory it had only been given to read"
+    area: "agent::build_command permission flags"
+    fixed_by: "the user chose auto mode with all projects in scope; agent runs now pass --permission-mode explicitly and log permission_denials"
+    pinned_by:
+      - "src/agent.rs tests::claude_commands (explicit --permission-mode)"
+    skill_change: none
+
+  - id: ITO-DF-13
+    summary: "Agent PR detection claimed any PR URL within six lines of a `gh pr create`, so a PR mentioned right after a creation was labelled too."
+    anchor: UNMODELED/agent-pr-detection
+    channel: unit-test
+    area: "prs::detect"
+    fixed_by: "only the first PR URL after the creation command (its output) is claimed"
+    pinned_by:
+      - "src/prs.rs tests::detects_created_prs_not_mentions"
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
@@ -187,6 +221,15 @@ blind:
       - "the 21:00 wall-clock slot and sleep catch-up: covered by schedule::tests (due), triggered manually in the graph"
       - "mail delivery: the report channel is a file-appending command"
     why: "fixture construction: the testbed replaces the agent, GitHub and the clock"
+
+  - case: "test_graph itermOrchestratorContainer (2026-10-24, second round)"
+    passes: true
+    could_not_have_caught:
+      - "Remote Control sessions: the container's agent is headless (provider command); `script` + `claude --remote-control`, the folder-trust prompt and replacement of the previous session are exercised only on the Mac"
+      - "agent PR labelling: needs gh and network; detection is unit-tested"
+      - "Codex tab matching with a real app-server and several Codex tabs in one directory"
+      - "disk_report sizes on a real machine (the container has none of the caches)"
+    why: "fixture construction: the testbed has no Claude login, GitHub or Codex app-server"
 
 instrument_defects:
   - id: ITO-TG-01

@@ -5,7 +5,7 @@
 # [tool.uv.sources]
 # testgraphsdk = { path = "../sdk/python", editable = true }
 # ///
-"""Assertion: the always-on clock. The hourly run started with the daemon; the daily run reviews
+"""Assertion: the always-on clock. The 3-hourly check started with the daemon; the daily run reviews
 each registered project with a fresh agent (and only those), then writes the rundown, sends it
 through the report channel (mail), and the daemon commits self-improvement/ after each step.
 
@@ -35,9 +35,9 @@ def log() -> str:
 
 @node(SPEC)
 def main(ctx):
-    hourly = t.wait_until(lambda: t.read_file(f"{SI}/runs/hourly.txt"), timeout=30, what="hourly run at start")
-    t.wait_until(lambda: "hourly " in log(), timeout=30, what="hourly commit")
-    agenda = json.loads(t.read_file(f"{SI}/runs/hourly.agenda.json") or "{}")
+    hourly = t.wait_until(lambda: t.read_file(f"{SI}/runs/check.txt"), timeout=30, what="hourly run at start")
+    t.wait_until(lambda: "check " in log(), timeout=30, what="check commit")
+    agenda = json.loads(t.read_file(f"{SI}/runs/check.agenda.json") or "{}")
     t.api("POST", "/schedules/daily/run", {})
     t.wait_until(lambda: t.read_file(f"{SI}/runs/daily.txt"), timeout=90, what="daily run")
     commits = t.wait_until(lambda: "daily " in log() and log(), timeout=30, what="daily commit")
@@ -48,11 +48,11 @@ def main(ctx):
     today = datetime.date.today().isoformat()
     rundown = t.dexec(f"ls {SI}/daily", check=False)
     return t.finish(NodeResult, SPEC.id, {
-        "hourly_ran_at_start": hourly.startswith("Hourly check"),
-        "hourly_agent_used_mcp_agenda": "result" in agenda and not agenda["result"]["isError"],
+        "check_ran_at_start": hourly.startswith("Check ("),
+        "check_agent_used_mcp_agenda": "result" in agenda and not agenda["result"]["isError"],
         "registered_project_reviewed": review.startswith("Nightly project review for github.com/acme/widget"),
         "unregistered_project_not_reviewed": "tla-repo" not in runs,
-        "review_wrote_project_notes": "reviewed" in t.read_file(f"{SI}/projects/github.com_acme_widget/log.md"),
+        "review_wrote_project_notes": "reviewed" in t.read_file(f"{SI}/projects/acme__widget/log.md"),
         "last_review_marked": bool(widget["self_improvement"]["last_review_at"]),
         "rundown_written": rundown.strip() != "",
         "report_sent_by_mail_channel": "--channel mail Daily rundown" in contacts,

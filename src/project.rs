@@ -199,9 +199,37 @@ pub struct ProjectRecord {
     pub issues: Vec<IssueRef>,
     #[serde(default)]
     pub spawned: Vec<SpawnRef>,
+    /// PRs opened by agent sessions (detected in transcripts) and labelled `agent` on GitHub.
+    #[serde(default)]
+    pub agent_prs: Vec<AgentPr>,
+    /// Directory under self-improvement/projects/, fixed when the project is first seen so a
+    /// rename does not move its notes (`owner__name`, or the checkout's directory name).
+    #[serde(default)]
+    pub wiki_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPr {
+    pub number: u64,
+    pub url: String,
+    pub session: String,
+    pub provider: String,
+    pub at: DateTime<Utc>,
+    pub labeled: bool,
 }
 
 impl ProjectRecord {
+    /// This project's directory under self-improvement/projects/.
+    pub fn si_dir(&self) -> String {
+        if !self.wiki_dir.is_empty() {
+            return self.wiki_dir.clone();
+        }
+        safe_name(&match &self.github {
+            Some(g) => format!("{}__{}", g.owner, g.name),
+            None => self.name.clone(),
+        })
+    }
+
     pub fn file_name(&self) -> String {
         format!("{}.json", safe_name(&self.key))
     }
@@ -354,6 +382,8 @@ impl Projects {
                 self_improvement: SelfImprovementState::default(),
                 issues: vec![],
                 spawned: vec![],
+                agent_prs: vec![],
+                wiki_dir: String::new(),
             });
         match (&mut r.github, github) {
             (None, Some(g)) => r.github = Some(g),
@@ -384,6 +414,9 @@ impl Projects {
             if info.branch.is_some() {
                 w.branch = info.branch.clone();
             }
+        }
+        if r.wiki_dir.is_empty() {
+            r.wiki_dir = r.si_dir();
         }
         r.last_seen = now;
         key
@@ -502,12 +535,6 @@ pub fn claude_projects_dir() -> PathBuf {
         })
 }
 
-pub fn codex_sessions_dir() -> PathBuf {
-    std::env::var("ITERM_ORCHESTRATOR_CODEX_SESSIONS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".codex/sessions"))
-}
-
 /// Claude Code's directory name for a cwd: every non-alphanumeric character becomes `-`.
 pub fn claude_slug(path: &str) -> String {
     path.chars()
@@ -603,45 +630,33 @@ pub fn project_transcripts(p: &ProjectRecord, since: Option<DateTime<Utc>>) -> V
             }
         }
     }
+    // Codex: its own thread index (titles, first messages, desktop/IDE threads included).
     let cutoff = since.unwrap_or_else(|| Utc::now() - chrono::Duration::days(60));
-    for fp in codex_rollouts(&codex_sessions_dir(), cutoff) {
-        if let Some(cwd) = codex_cwd(&fp) {
-            if p.contains(&cwd) {
-                if let Some(i) = info_for("codex", &fp) {
-                    out.push(i);
-                }
-            }
+    for t in crate::codex::user_threads(&crate::codex::codex_home(), cutoff) {
+        if !p.contains(&t.cwd) {
+            continue;
         }
+        let bytes = std::fs::metadata(&t.rollout_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let first = if t.first_user_message.is_empty() {
+            t.title.clone()
+        } else {
+            t.first_user_message.clone()
+        };
+        out.push(TranscriptInfo {
+            provider: "codex".into(),
+            path: t.rollout_path,
+            session_id: t.id,
+            modified: t.updated,
+            bytes,
+            first_prompt: first.chars().take(200).collect(),
+        });
     }
     if let Some(s) = since {
         out.retain(|t| t.modified >= s);
     }
     out.sort_by(|a, b| b.modified.cmp(&a.modified));
-    out
-}
-
-fn codex_rollouts(dir: &Path, cutoff: DateTime<Utc>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![(dir.to_path_buf(), 0)];
-    while let Some((d, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() && depth < 4 {
-                stack.push((p, depth + 1));
-            } else if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
-                let fresh = std::fs::metadata(&p)
-                    .and_then(|m| m.modified())
-                    .map(|m| DateTime::<Utc>::from(m) >= cutoff)
-                    .unwrap_or(false);
-                if fresh {
-                    out.push(p);
-                }
-            }
-        }
-    }
     out
 }
 
@@ -660,17 +675,6 @@ fn claude_cwd(path: &Path) -> Option<String> {
                 .as_str()
                 .map(String::from)
         })
-}
-
-fn codex_cwd(path: &Path) -> Option<String> {
-    use std::io::{BufRead, BufReader};
-    let f = std::fs::File::open(path).ok()?;
-    let line = BufReader::new(f).lines().next()?.ok()?;
-    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-    v.pointer("/payload/cwd")
-        .or_else(|| v.get("cwd"))
-        .and_then(|c| c.as_str())
-        .map(String::from)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -883,6 +887,11 @@ mod tests {
         );
         assert!(p.worktrees.contains_key("/r/app-worktrees/x"));
         assert_eq!(p.github.as_ref().unwrap().id, Some(7));
+        assert_eq!(
+            p.si_dir(),
+            "acme__app",
+            "the wiki dir stays put across the rename"
+        );
         assert_eq!(b.lookup_path("/r/app-worktrees/x/src"), Some(k1.clone()));
         assert_eq!(b.lookup_path("/r/application"), None);
         assert_eq!(b.resolve("acme/app2"), Some(k1.clone()));
@@ -937,6 +946,8 @@ mod tests {
             self_improvement: Default::default(),
             issues: vec![],
             spawned: vec![],
+            agent_prs: vec![],
+            wiki_dir: String::new(),
         };
         let only_sub = project_transcripts(&p, None);
         assert_eq!(only_sub.len(), 1, "{only_sub:?}");
