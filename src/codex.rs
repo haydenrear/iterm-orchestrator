@@ -346,6 +346,15 @@ pub fn turn_open(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Two observations of a tab's process start time name the same process. Unknown on either side
+/// is not evidence of a new one.
+fn same_process(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= chrono::Duration::seconds(5),
+        _ => true,
+    }
+}
+
 /// Where a tab's binding stands.
 #[derive(Debug, Clone)]
 pub struct Binding {
@@ -405,21 +414,26 @@ impl Tracker {
         let current = self.bindings.get(pane).cloned();
         // `/resume`: the tab left its thread for another one, which the start time cannot name.
         let mut resumed = false;
+        let now = Utc::now();
+        let fresh = |b: &Binding| {
+            threads
+                .iter()
+                .find(|t| t.id == b.thread.id)
+                .map(|t| t.updated)
+                .unwrap_or(b.thread.updated)
+        };
         let rebind = match &current {
             None => true,
             Some(b) if b.thread.cwd != cwd => true,
-            // A new Codex process in the tab: decide again.
-            Some(b) if proc_started.is_some() && b.proc_started != proc_started => true,
-            // Mid-turn the thread is still this tab's, however long a tool call keeps it quiet.
-            Some(b) if b.in_turn => false,
+            // A new Codex process in the tab: decide again. The start time is derived from
+            // `ps etime` each poll, so it jitters by a second or so for the same process.
+            Some(b) if !same_process(b.proc_started, proc_started) => true,
+            // Mid-turn the thread is still this tab's, however long a tool call keeps it quiet
+            // (bounded: a turn that died without an end line must not pin the tab forever).
+            Some(b) if b.in_turn && now - fresh(b) < chrono::Duration::minutes(30) => false,
             // Working, its thread still for a minute, another same-cwd thread moving: /resume.
             Some(b) => {
-                let now = Utc::now();
-                let fresh = threads
-                    .iter()
-                    .find(|t| t.id == b.thread.id)
-                    .map(|t| t.updated)
-                    .unwrap_or(b.thread.updated);
+                let fresh = fresh(b);
                 resumed = working
                     && now - fresh > chrono::Duration::seconds(60)
                     && threads.iter().any(|t| {
@@ -586,6 +600,51 @@ mod tests {
         let (_, evs) = tr.sync("P", "/w/app", started, false).unwrap();
         assert_eq!(evs.unwrap(), vec![RolloutEvent::TurnEnd(Some("ok".into()))]);
         assert!(!tr.bindings["P"].in_turn);
+        assert_eq!(tr.sync("P", "/w/app", started, true).unwrap().0.id, "other");
+    }
+
+    #[test]
+    fn the_same_process_seen_again_keeps_its_binding() {
+        // `ps etime` has whole seconds; Utc::now() - etime moves a little every poll.
+        let d = tempfile::tempdir().unwrap();
+        let ts = same_cwd_pair(d.path(), &[DONE]);
+        let started = Utc::now() - chrono::Duration::minutes(301);
+        let mut tr = Tracker::default();
+        tr.set_threads(ts);
+        assert_eq!(
+            tr.sync("P", "/w/app", Some(started), false).unwrap().0.id,
+            "mine"
+        );
+        // The user /resumes `other`; the next polls see the same process a second or so off.
+        assert_eq!(
+            tr.sync("P", "/w/app", Some(started), true).unwrap().0.id,
+            "other"
+        );
+        for jitter_ms in [400, -900, 1300] {
+            let seen = Some(started + chrono::Duration::milliseconds(jitter_ms));
+            let (t, evs) = tr.sync("P", "/w/app", seen, false).unwrap();
+            assert_eq!(
+                (t.id.as_str(), evs.is_some()),
+                ("other", true),
+                "jitter {jitter_ms}ms"
+            );
+        }
+        // Start time unknown this poll (foreground was a Codex child): not a new process either.
+        assert!(tr.sync("P", "/w/app", None, false).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_turn_that_never_ended_stops_pinning_the_tab() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ts = same_cwd_pair(d.path(), &[STARTED]);
+        let started = Some(Utc::now() - chrono::Duration::minutes(301));
+        let mut tr = Tracker::default();
+        tr.set_threads(ts.clone());
+        assert_eq!(tr.sync("P", "/w/app", started, false).unwrap().0.id, "mine");
+        assert!(tr.bindings["P"].in_turn);
+        // The turn died without an end line and `mine` has been still for 45 minutes.
+        ts[0].updated = Utc::now() - chrono::Duration::minutes(45);
+        tr.set_threads(ts);
         assert_eq!(tr.sync("P", "/w/app", started, true).unwrap().0.id, "other");
     }
 

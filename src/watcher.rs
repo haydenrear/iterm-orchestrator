@@ -351,13 +351,10 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             entry.provider = detect_provider(&s.name, &info.command);
             if entry.provider == crate::snapshot::Provider::Codex {
                 if let Some(cwd) = entry.cwd.clone() {
-                    codex_events.extend(self.codex_sync(
-                        &s.id,
-                        &cwd,
-                        info.started,
-                        s.processing,
-                        now,
-                    ));
+                    // The start time counts only when the foreground process is Codex itself, not
+                    // a child it put in the foreground for a moment.
+                    let started = info.started.filter(|_| info.command.contains("codex"));
+                    codex_events.extend(self.codex_sync(&s.id, &cwd, started, s.processing, now));
                 }
             }
 
@@ -599,8 +596,9 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         let event_name = ev.event.clone();
         self.with_session(&snapshot, |r, now| {
             // The session is running in this tab again (resumed after it went inactive or was
-            // closed): the same record comes back; the closure clears unless it was `keep`.
-            if !is_end && !r.state.is_live() {
+            // closed): the same record comes back; the closure clears unless it was `keep`. An
+            // idle Notification is not new work and does not undo a decision.
+            if !is_end && event_name != "Notification" && !r.state.is_live() {
                 r.transition(
                     SessionState::Active,
                     &format!("activity in its tab ({event_name})"),
@@ -621,8 +619,11 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             } else if matches!(
                 event_name.as_str(),
                 "PostToolUse" | "PreToolUse" | "Notification" | "SessionStart"
-            ) && r.state != SessionState::Active
+            ) && r.state.is_live()
+                && r.state != SessionState::Active
             {
+                // Live but stopped or completed: working again. (Non-live records were revived
+                // above, or deliberately not, for a Notification.)
                 r.transition(SessionState::Active, &event_name, now);
             }
         })
@@ -796,6 +797,7 @@ mod tests {
             pid: 100,
             tty: Some(tty.into()),
             foreground: true,
+            multiplexed: false,
         })
     }
 
@@ -804,6 +806,7 @@ mod tests {
             pid: 200,
             tty: None,
             foreground: false,
+            multiplexed: false,
         })
     }
 
@@ -998,6 +1001,34 @@ mod tests {
         assert_eq!(c.state, SessionState::Active);
         assert!(c.closure.is_none() && c.inactive_reason.is_none() && c.closed_at.is_none());
         assert_eq!(c.user_prompts, 2);
+        // An idle Notification is not new work: a decided session stays decided.
+        w.deactivate("claude-s", "agent session ended").await;
+        w.sessions
+            .write()
+            .await
+            .map
+            .get_mut("claude-s")
+            .unwrap()
+            .decide(Decision::CloseSkip, "", Utc::now());
+        w.ingest(hook(
+            Provider::Claude,
+            "P1",
+            "Notification",
+            "claude-s",
+            tab_agent("ttys001"),
+        ))
+        .await;
+        let c = rec(w, "claude-s").await.unwrap();
+        assert_eq!(c.state, SessionState::Closed);
+        assert_eq!(c.closure.map(|c| c.decision), Some(Decision::CloseSkip));
+        w.ingest(hook(
+            Provider::Claude,
+            "P1",
+            "UserPromptSubmit",
+            "claude-s",
+            tab_agent("ttys001"),
+        ))
+        .await;
         // A Stop is activity too: an inactive session that finishes a turn is stopped, not inactive.
         w.deactivate("claude-s", "agent session ended").await;
         w.ingest(hook(

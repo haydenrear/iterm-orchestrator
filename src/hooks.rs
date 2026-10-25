@@ -36,6 +36,9 @@ pub struct AgentProc {
     /// In its terminal's foreground process group.
     #[serde(default)]
     pub foreground: bool,
+    /// Inside tmux or screen: its terminal is the multiplexer's pane, not the iTerm tab's.
+    #[serde(default)]
+    pub multiplexed: bool,
 }
 
 /// One process as `ps` reports it.
@@ -85,6 +88,7 @@ pub fn find_agent(
             pid,
             tty: bare_tty(&info.tty).map(String::from),
             foreground: info.stat.contains('+'),
+            multiplexed: false,
         };
         let p = prog(&info.command);
         if !provider.is_empty() && p.contains(provider) {
@@ -98,24 +102,35 @@ pub fn find_agent(
     fallback
 }
 
-/// `ps` for one process.
-pub fn ps_lookup(pid: u32) -> Option<ProcInfo> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "ppid=,tty=,stat=,command=", "-p", &pid.to_string()])
+/// The process table, from one `ps` (a hook runs on every tool call; one spawn, not one per
+/// ancestor).
+pub fn ps_table() -> std::collections::HashMap<u32, ProcInfo> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,tty=,stat=,command="])
         .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.split_whitespace();
-    let ppid = parts.next()?.parse().ok()?;
-    let tty = parts.next()?.to_string();
-    let stat = parts.next()?.to_string();
-    let command = parts.collect::<Vec<_>>().join(" ");
-    Some(ProcInfo {
-        ppid,
-        tty,
-        stat,
-        command,
-    })
+    else {
+        return Default::default();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let pid = parts.next()?.parse().ok()?;
+            let ppid = parts.next()?.parse().ok()?;
+            let tty = parts.next()?.to_string();
+            let stat = parts.next()?.to_string();
+            let command = parts.collect::<Vec<_>>().join(" ");
+            Some((
+                pid,
+                ProcInfo {
+                    ppid,
+                    tty,
+                    stat,
+                    command,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +194,8 @@ impl AgentEvent {
         let Some(tty) = a.tty.as_deref().and_then(bare_tty) else {
             return Some(false);
         };
-        Some(a.foreground && bare_tty(pane_tty).map(|p| p == tty).unwrap_or(true))
+        let same_tty = a.multiplexed || bare_tty(pane_tty).map(|p| p == tty).unwrap_or(true);
+        Some(a.foreground && same_tty)
     }
 
     pub fn is_user_prompt(&self) -> bool {
@@ -427,8 +443,8 @@ mod tests {
     }
 
     #[test]
-    fn ps_lookup_reads_a_real_process() {
-        let me = ps_lookup(std::process::id()).unwrap();
+    fn ps_table_reads_this_process() {
+        let me = ps_table().remove(&std::process::id()).unwrap();
         assert_eq!(me.ppid, std::os::unix::process::parent_id());
         assert!(!me.stat.is_empty() && !me.command.is_empty());
     }
@@ -453,8 +469,24 @@ mod tests {
                 pid: 2,
                 tty: tty.map(String::from),
                 foreground: fg,
+                multiplexed: false,
             })
         };
+        // claude inside tmux in the tab: the tmux pane's tty, flagged by the relay.
+        let tmux = Some(AgentProc {
+            pid: 3,
+            tty: Some("ttys012".into()),
+            foreground: true,
+            multiplexed: true,
+        });
+        assert_eq!(ev(tmux).runs_in("/dev/ttys005"), Some(true), "tmux pane");
+        let tmux_child = Some(AgentProc {
+            pid: 4,
+            tty: None,
+            foreground: false,
+            multiplexed: true,
+        });
+        assert_eq!(ev(tmux_child).runs_in("/dev/ttys005"), Some(false));
         assert_eq!(
             ev(None).runs_in("/dev/ttys005"),
             None,

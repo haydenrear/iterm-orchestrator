@@ -265,6 +265,30 @@ catch:
       - "src/codex.rs tests::a_stale_updated_at_ms_does_not_hide_a_busy_thread"
     skill_change: none
 
+  - id: ITO-DF-24
+    summary: "The PR's own 'new Codex process' rebind compared the tab process start time for equality, but it is Utc::now() - ps etime (whole seconds), so it changed every poll: every Codex tab re-ran choose_thread each poll, skipping the mid-turn guard and undoing a /resume (ping-pong, each flip a SessionInactive). The start time could also be a Codex child's, since inspect_tty picks the last foreground process."
+    anchor: UNMODELED/codex-binding
+    channel: code-review
+    channel_note: "/code-review of PR #4 before merge; the unit tests reused one fixed start time and the fake backend has a fixed started_at"
+    area: "codex::Tracker::sync, watcher::poll_once codex_sync call"
+    fixed_by: "same_process: start times within 5 s (unknown is not a new process); start time passed only when the foreground command is codex"
+    pinned_by:
+      - "src/codex.rs tests::the_same_process_seen_again_keeps_its_binding (mutation restoring equality is caught)"
+    skill_change: none
+
+  - id: ITO-DF-25
+    summary: "Review findings on the same PR: an idle Notification hook revived a closed session and cleared the user's decision (through both the new revival and the older activity branch); claude inside tmux/screen in a tab was dropped as a child (its tty is the multiplexer's); a turn that died without an end line pinned the tab forever; the relay spawned one ps per ancestor on every tool call."
+    anchor: Internal.AgentActivity
+    channel: code-review
+    channel_note: "/code-review of PR #4 before merge"
+    area: "watcher::ingest, hooks::runs_in / find_agent / ps_table, codex::Tracker::sync"
+    fixed_by: "Notification never revives a non-live record and the older branch applies to live records only; the relay flags TMUX/STY and runs_in then skips the tty match; the mid-turn guard lapses after 30 quiet minutes; one ps -axo snapshot per hook"
+    pinned_by:
+      - "src/watcher.rs tests::new_activity_brings_the_same_record_back (Notification case)"
+      - "src/hooks.rs tests::a_hook_runs_in_a_pane_only_from_its_foreground_agent (tmux cases), tests::ps_table_reads_this_process"
+      - "src/codex.rs tests::a_turn_that_never_ended_stops_pinning_the_tab"
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
