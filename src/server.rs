@@ -1307,7 +1307,14 @@ async fn spawn<I: Iterm + Clone + 'static>(
         req.provider.as_str()
     };
     let cmd = match provider {
-        "claude" => format!("claude {}", crate::iterm::shell_quote(&task)),
+        "claude" => match &app.cfg.agent.model {
+            Some(m) => format!(
+                "claude --model {} {}",
+                crate::iterm::shell_quote(m),
+                crate::iterm::shell_quote(&task)
+            ),
+            None => format!("claude {}", crate::iterm::shell_quote(&task)),
+        },
         "codex" => format!("codex {}", crate::iterm::shell_quote(&task)),
         other => {
             return Err(bad(format!(

@@ -648,6 +648,9 @@ pub async fn query_session(cfg: &Config, s: &SessionRecord, prompt: &str) -> Res
             "claude" => {
                 let mut c = Command::new("claude");
                 c.args(["-p", "--resume", &s.id, "--fork-session", "--output-format", "json", "--tools", ""]);
+                if let Some(m) = &cfg.agent.model {
+                    c.args(["--model", m]);
+                }
                 c
             }
             // An ephemeral, read-only fork: nothing is saved and the original thread is untouched.
