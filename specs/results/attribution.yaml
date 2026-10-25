@@ -187,6 +187,18 @@ catch:
     pinned_by: []
     skill_change: none
 
+  - id: ITO-DF-18
+    summary: "Daemon deadlocked: poll_once holds the registry write lock while taking the session book; GET /transcript, GET /sessions/:id and session_key held the session book while calling panes() (registry read). Every route touching the registry then hung (status, panes, agenda, all MCP tools); /health and /events still answered."
+    anchor: UNMODELED/lock-order
+    channel: user-report
+    channel_note: "user saw MCP tools time out and `iterm-orchestrator status` hang; sample showed all threads parked, no osascript child"
+    area: "server.rs transcript/session/session_key lock order vs watcher::poll_once; agenda took sessions before projects"
+    impact: "the whole daemon stops until restarted; races any MCP read_transcript/get_session/decide/harvest/reopen/query call against a poll tick"
+    fixed_by: "panes() snapshot before the session book; agenda takes projects then sessions; lock order documented on Watcher"
+    pinned_by:
+      - "manual: 600 /sessions/:id + /transcript calls against the live daemon, 0 timeouts"
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:

@@ -71,6 +71,8 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     pub cfg: Arc<Config>,
     pub iterm: I,
     pub store: Store,
+    /// Lock order when holding more than one: registry, then projects, then sessions. The poller
+    /// holds the registry while it updates sessions, so never call `panes()` with a book held.
     pub registry: Registry,
     pub sessions: SessionBook,
     pub projects: ProjectBook,

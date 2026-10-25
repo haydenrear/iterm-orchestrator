@@ -562,6 +562,8 @@ async fn transcript<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
     Query(q): Query<TranscriptQ>,
 ) -> Result<Json<serde_json::Value>, Err> {
+    // Panes before sessions: the poller holds the registry while it takes the session book.
+    let panes = app.watcher.panes().await;
     let path = {
         let book = app.watcher.sessions.read().await;
         let by_id = book
@@ -571,7 +573,6 @@ async fn transcript<I: Iterm + Clone + 'static>(
         match by_id {
             Some(p) => Some(p),
             None => {
-                let panes = app.watcher.panes().await;
                 resolve_pane(&panes, &q.session).and_then(|p| {
                     p.transcript_path
                         .clone()
@@ -613,11 +614,11 @@ async fn session<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::session::SessionRecord>, Err> {
+    let panes = app.watcher.panes().await;
     let book = app.watcher.sessions.read().await;
     if let Some(r) = book.map.get(&id) {
         return Ok(Json(r.clone()));
     }
-    let panes = app.watcher.panes().await;
     let r = book
         .map
         .values()
@@ -730,8 +731,8 @@ async fn actions<I: Iterm + Clone + 'static>(
 async fn agenda<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
 ) -> Json<Vec<crate::agenda::AgendaItem>> {
-    let sessions = app.watcher.sessions.read().await;
     let projects = app.watcher.projects.read().await;
+    let sessions = app.watcher.sessions.read().await;
     Json(crate::agenda::compute(&sessions, &projects, Utc::now()))
 }
 
@@ -1015,6 +1016,7 @@ async fn project_issue<I: Iterm + Clone + 'static>(
 
 /// Exact id, id prefix, or a pane reference.
 async fn session_key<I: Iterm + Clone + 'static>(app: &App<I>, id: &str) -> Result<String, Err> {
+    let panes = app.watcher.panes().await;
     let book = app.watcher.sessions.read().await;
     if book.map.contains_key(id) {
         return Ok(id.to_string());
@@ -1022,7 +1024,6 @@ async fn session_key<I: Iterm + Clone + 'static>(app: &App<I>, id: &str) -> Resu
     if let Some(k) = book.map.keys().find(|k| k.starts_with(id)) {
         return Ok(k.clone());
     }
-    let panes = app.watcher.panes().await;
     resolve_pane(&panes, id)
         .and_then(|p| book.by_pane(&p.id))
         .map(|r| r.id.clone())
