@@ -31,3 +31,7 @@ Rust `iterm-orchestrator` daemon/CLI. Read `README.md` for the product; this fil
 Attribute every defect you hit in `specs/results/attribution.yaml`: a CATCH row anchored to
 `Internal.<Action>` or `UNMODELED/<bin>`, with channel and pin. Add REACH/BLIND rows when you add
 an invariant or a graph node.
+
+Claude model compatibility errors after `claude update`: compare `~/.local/bin/claude --version`
+with `/opt/homebrew/bin/claude --version`. launchd previously preferred the older Homebrew
+copy. Agent commands now prefer the native installation explicitly.

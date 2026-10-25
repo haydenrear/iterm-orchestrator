@@ -1,0 +1,407 @@
+{
+  "accept_new": false,
+  "accept_new_promotion": null,
+  "active_ticket_dir": "specs/tickets/3-rundown-remote-control",
+  "commit_recommendation": {
+    "git_add": "git add specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control specs/current specs/results/skill_feedback.md specs/results/complexity_ledger.json",
+    "git_commit": "git commit -m 'record spec history for 3-rundown-remote-control'",
+    "message": "It is recommended to commit this history directory now: specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control"
+  },
+  "complexity_delta": {
+    "direction": "baseline",
+    "metrics": {},
+    "note": "no previous ledger entry; this entry establishes the baseline",
+    "previous_scope_id": null
+  },
+  "complexity_ledger": {
+    "coverage_audit": {
+      "in_scope_gaps": null,
+      "passing": false,
+      "report": "",
+      "scope_source": "",
+      "status": "not_run"
+    },
+    "delta": {
+      "direction": "baseline",
+      "metrics": {},
+      "note": "no previous ledger entry; this entry establishes the baseline",
+      "previous_scope_id": null
+    },
+    "errors": [
+      "REJECTED -- no recursive refinement record. Every close carries either an approved recommendation with evidence, or an explicit 'searched, found none'. Set `refinement.searched: true` and record the outcome.",
+      "REJECTED -- no `narrative:` recorded. The ledger's machine-checked core is deliberately narrow; the narrative carries the reasoning, the measured alternatives, and any finding the core cannot express."
+    ],
+    "input_path": "specs/tickets/3-rundown-remote-control/results/complexity_ledger.yaml",
+    "justification": "",
+    "ledger_path": "specs/results/complexity_ledger.json",
+    "metrics": {
+      "action_attribution": "top-level disjuncts of the next-state relation Next, called-operator bodies expanded transitively; helpers are not actions",
+      "actions": 12,
+      "actions_from_fallback_heuristic": false,
+      "bound": 82944,
+      "bound_complete": false,
+      "bound_resolved_variables": 4,
+      "bound_unresolved_variables": [
+        "up",
+        "busy",
+        "recent",
+        "everCompleted",
+        "marker",
+        "signal",
+        "badWrite"
+      ],
+      "budget_utilization": {
+        "max_state_space_bound": {
+          "bound_complete": false,
+          "cap": 1000000,
+          "caveat": "the bound is a product over 4 of 11 declared variables (7 unresolved: up, busy, recent, everCompleted, marker, signal, badWrite), so percent-of-cap is not a measurement and within_cap is UNKNOWN -- an incomplete bound at or under the cap is not evidence of anything",
+          "percent": null,
+          "percent_lower_bound": 8.3,
+          "used": 82944,
+          "within_cap": null
+        }
+      },
+      "depth": null,
+      "distinct_states": null,
+      "gate_passed": false,
+      "gate_violations": [
+        "state-space upper bound 82,944 is INCOMPLETE and CANNOT be compared against max_state_space_bound 1,000,000: product over 4 of 11 declared variables (7 unresolved: up, busy, recent, everCompleted, marker, signal, badWrite) -- a LOWER BOUND on the declared-representation bound, not the bound. Percent-of-cap over an incomplete bound is not a measurement, so this scan reports the cap comparison as unknown rather than as within cap",
+        "component C1 is touched by 10 actions (UserPrompt, QuietPeriod, PaneClosed, SessionEnd, Harvest, Reopen, Stop, Decide, AgentCloseOut, AgentResolve), exceeding max_component_actions 8"
+      ],
+      "generated_states": null,
+      "modularity": 0.08239022181982801,
+      "variables": 11
+    },
+    "narrative": "",
+    "notes": [
+      "NOTE: TLC reports incomplete; comparison skipped.",
+      "coverage audit (MF-026) is `not_run`: audit has not been run for this scope. RECORDED, NOT REFUSED (2026-08-04). The four oracles check fidelity of what is modeled and are bounded to it; unmodeled surface is invisible to all of them while they report green, and this is the only sweep that looks at it. Run `prompts/coverage_audit.md` if you want that read on this scope."
+    ],
+    "recorded_at_utc": "2026-10-25T14:15:27.311413+00:00",
+    "refinement": {
+      "applied": false,
+      "approved_by": "",
+      "detail": "",
+      "measured": false,
+      "outcome": "",
+      "searched": false
+    },
+    "retention": {
+      "effect_conformance": {
+        "classification": "unverified",
+        "evidence": "",
+        "status": "not_run",
+        "value": null
+      },
+      "external_coverage": {
+        "classification": "unverified",
+        "evidence": "",
+        "status": "not_run",
+        "value": null
+      },
+      "kill_rate": {
+        "classification": "unverified",
+        "evidence": "",
+        "status": "not_run",
+        "value": null
+      }
+    },
+    "retention_summary": [
+      "kill_rate=not_run (UNVERIFIED)",
+      "effect_conformance=not_run (UNVERIFIED)",
+      "external_coverage=not_run (UNVERIFIED)"
+    ],
+    "schema_version": 1,
+    "scope": "ticket",
+    "scope_id": "3-rundown-remote-control",
+    "tlc_findings": [
+      {
+        "level": "NOTE",
+        "message": "TLC reports incomplete; comparison skipped."
+      }
+    ],
+    "transition_diff": "",
+    "validated_refactor": {
+      "behavior_tests": {
+        "classification": "unverified",
+        "evidence": "TODO -- path to the behavior-test output",
+        "status": "",
+        "value": null
+      },
+      "descriptor_comparison": {
+        "classification": "unverified",
+        "evidence": "TODO -- path to the before/after descriptor comparison",
+        "status": "",
+        "value": null
+      },
+      "tlc_after": {
+        "classification": "unverified",
+        "evidence": "TODO -- path to the post-change TLC output",
+        "status": "",
+        "value": null
+      },
+      "tlc_before": {
+        "classification": "unverified",
+        "evidence": "TODO -- path to the pre-change TLC output",
+        "status": "",
+        "value": null
+      }
+    },
+    "validated_refactor_summary": [
+      "tlc_before=(absent) (UNVERIFIED)",
+      "tlc_after=(absent) (UNVERIFIED)",
+      "behavior_tests=(absent) (UNVERIFIED)",
+      "descriptor_comparison=(absent) (UNVERIFIED)"
+    ],
+    "verdict": "rejected",
+    "workflow": "desired-ticket-workflow"
+  },
+  "created_at_utc": "2026-10-25T14:15:27.333409+00:00",
+  "desired_only": true,
+  "entry_name": "ticket-000-3-rundown-remote-control",
+  "feedback_filed": false,
+  "feedback_filed_where": [],
+  "git": {
+    "branch": "feature/3-rundown-remote-control",
+    "commit": "94965b3",
+    "inside_work_tree": "true"
+  },
+  "guard_weakening": {
+    "bypassed": [],
+    "flags": [],
+    "force": false,
+    "model_action": "CloseTicket",
+    "note": "RC-01: a close taken under a guard-weakening flag is a different modeled state from one taken under the guard. Recorded, never refused.",
+    "weakened": false
+  },
+  "history_policy": "append-only by convention; existing entries are not overwritten and filesystem permissions remain git-friendly",
+  "kind": "ticket",
+  "promotion": {
+    "destination": "specs",
+    "merged": [
+      {
+        "destination": "specs/current",
+        "files": [
+          {
+            "destination": "specs/current/Attention.cfg",
+            "relative": "Attention.cfg",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Attention.cfg"
+          },
+          {
+            "destination": "specs/current/Attention.tla",
+            "relative": "Attention.tla",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Attention.tla"
+          },
+          {
+            "destination": "specs/current/Core.tla",
+            "relative": "Core.tla",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Core.tla"
+          },
+          {
+            "destination": "specs/current/Internal.cfg",
+            "relative": "Internal.cfg",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Internal.cfg"
+          },
+          {
+            "destination": "specs/current/Internal.tla",
+            "relative": "Internal.tla",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Internal.tla"
+          },
+          {
+            "destination": "specs/current/README.md",
+            "relative": "README.md",
+            "source": "specs/tickets/3-rundown-remote-control/desired/README.md"
+          },
+          {
+            "destination": "specs/current/Rundown.cfg",
+            "relative": "Rundown.cfg",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Rundown.cfg"
+          },
+          {
+            "destination": "specs/current/Rundown.tla",
+            "relative": "Rundown.tla",
+            "source": "specs/tickets/3-rundown-remote-control/desired/Rundown.tla"
+          },
+          {
+            "destination": "specs/current/__init__.py",
+            "relative": "__init__.py",
+            "source": "specs/tickets/3-rundown-remote-control/desired/__init__.py"
+          },
+          {
+            "destination": "specs/current/docs/session_state_machine.dot",
+            "relative": "docs/session_state_machine.dot",
+            "source": "specs/tickets/3-rundown-remote-control/desired/docs/session_state_machine.dot"
+          },
+          {
+            "destination": "specs/current/docs/session_state_machine.png",
+            "relative": "docs/session_state_machine.png",
+            "source": "specs/tickets/3-rundown-remote-control/desired/docs/session_state_machine.png"
+          },
+          {
+            "destination": "specs/current/spec_manifest.yaml",
+            "relative": "spec_manifest.yaml",
+            "source": "specs/tickets/3-rundown-remote-control/desired/spec_manifest.yaml"
+          },
+          {
+            "destination": "specs/current/tests/test_program_model_onboarding.py",
+            "relative": "tests/test_program_model_onboarding.py",
+            "source": "specs/tickets/3-rundown-remote-control/desired/tests/test_program_model_onboarding.py"
+          }
+        ],
+        "kept_current": [],
+        "operation": "promote ticket desired onto project current, preserving unseeded current-only paths",
+        "preserved": [],
+        "removed": [],
+        "role": "current",
+        "seed_basis": "seed manifest recorded at open; removing only seeded paths the ticket dropped",
+        "seed_recorded": true,
+        "source": "specs/tickets/3-rundown-remote-control/desired"
+      }
+    ],
+    "operation": "replace project current with ticket desired and merge ticket artifacts into project specs",
+    "source": "specs/tickets/3-rundown-remote-control"
+  },
+  "refinement_record": {
+    "applied": false,
+    "approved_by": "",
+    "detail": "",
+    "measured": false,
+    "outcome": "",
+    "searched": false
+  },
+  "results": [
+    {
+      "exists": true,
+      "role": "result",
+      "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/results/validation.md",
+      "source": "specs/tickets/3-rundown-remote-control/results/validation.md"
+    }
+  ],
+  "retention_evidence": {
+    "effect_conformance": {
+      "classification": "unverified",
+      "evidence": "",
+      "status": "not_run",
+      "value": null
+    },
+    "external_coverage": {
+      "classification": "unverified",
+      "evidence": "",
+      "status": "not_run",
+      "value": null
+    },
+    "kill_rate": {
+      "classification": "unverified",
+      "evidence": "",
+      "status": "not_run",
+      "value": null
+    }
+  },
+  "schema_version": 1,
+  "skill_feedback": {
+    "close_out_entries": 1,
+    "close_out_entry": "Close-out ticket 3-rundown-remote-control",
+    "declared_status": "unreviewed",
+    "deferred_validation": [],
+    "feedback_repository": "spec-double-compiler / tla-spec-dev",
+    "filed": false,
+    "filed_where": [],
+    "findings": [],
+    "findings_filed": 0,
+    "findings_total": 0,
+    "findings_unfiled": [],
+    "path": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/results/skill_feedback.md",
+    "prompt_sections": [
+      "surviving-mutants",
+      "unmodelable-effects",
+      "budget-and-metric",
+      "profile-schema-cli"
+    ],
+    "resolved": false,
+    "role": "skill_feedback",
+    "template_emitted": true
+  },
+  "snapshots": [
+    {
+      "exists": true,
+      "role": "program_model",
+      "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/snapshots/program_model",
+      "source": "specs/program_model"
+    },
+    {
+      "exists": true,
+      "role": "desired_program_model",
+      "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/snapshots/desired_program_model",
+      "source": "specs/desired_program_model"
+    },
+    {
+      "exists": true,
+      "role": "current",
+      "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/snapshots/current",
+      "source": "specs/current"
+    },
+    {
+      "exists": true,
+      "moved": true,
+      "pruned": [],
+      "role": "ticket_workdir",
+      "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/ticket",
+      "source": "specs/tickets/3-rundown-remote-control"
+    }
+  ],
+  "spec_root": "specs",
+  "summary": "Implemented and validated issue #3",
+  "ticket": {
+    "acceptance": {
+      "assertions": [
+        "The production slice refines to the current model.",
+        "The current model advances toward the desired model."
+      ],
+      "commands": [
+        "cargo test"
+      ],
+      "evidence": []
+    },
+    "current_increment": {
+      "adapters": [
+        "FakeIterm"
+      ],
+      "graph_after_unit_pass": [
+        "iterm-orchestrator.schedule.runs"
+      ],
+      "model_actions": [
+        "Rundown.Restore"
+      ],
+      "model_state": [
+        "Rundown.tabs, phase, day, sent"
+      ],
+      "unit_tests": [
+        "pytest specs/current/tests"
+      ]
+    },
+    "depends_on": [],
+    "desired_actions": [
+      "Rundown.Restore"
+    ],
+    "id": "3-rundown-remote-control",
+    "implementation_scope": [
+      "src/agent.rs, src/schedule.rs, src/install.rs, src/server.rs, templates/prompts"
+    ],
+    "objective": "Keep one visible Remote Control entry point; replace owned rundown tabs and skip prior-day daily slots.",
+    "status": "done",
+    "title": "Visible Remote Control rundown tabs"
+  },
+  "ticket_id": "3-rundown-remote-control",
+  "ticket_index": 0,
+  "ticket_plan": "specs/desired_program_model/ticket_plan.yaml",
+  "ticket_status": "done",
+  "ticket_workdir": {
+    "exists": true,
+    "moved": true,
+    "pruned": [],
+    "role": "ticket_workdir",
+    "snapshot": "specs/.history/desired-ticket-workflow/ticket-000-3-rundown-remote-control/ticket",
+    "source": "specs/tickets/3-rundown-remote-control"
+  },
+  "workflow_name": "desired-ticket-workflow"
+}

@@ -111,3 +111,15 @@ finite_model:
 case_codegen:
   style: explicit_transition_cases
   generation_status: not_planned   # behavioral coverage is the itermOrchestratorContainer test graph
+
+# Scheduled Remote Control lifecycle (issue #3).
+rundown_component:
+  module: Rundown.tla
+  config: Rundown.cfg
+  actions:
+    Restore: src/agent.rs ensure_remote_tab
+    Check: src/agent.rs start_remote_tab
+    Daily: src/schedule.rs due + run_schedule
+    Close: iTerm tab closure
+  invariants: [OneOwnedTab, NightlyOnly]
+  evidence: cargo test agent::tests::remote_tab_lifecycle; cargo test schedule::tests

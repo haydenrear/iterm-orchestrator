@@ -1307,14 +1307,17 @@ async fn spawn<I: Iterm + Clone + 'static>(
         req.provider.as_str()
     };
     let cmd = match provider {
-        "claude" => match &app.cfg.agent.model {
-            Some(m) => format!(
-                "claude --model {} {}",
-                crate::iterm::shell_quote(m),
-                crate::iterm::shell_quote(&task)
-            ),
-            None => format!("claude {}", crate::iterm::shell_quote(&task)),
-        },
+        "claude" => {
+            let bin = crate::iterm::shell_quote(&crate::agent::claude_bin().to_string_lossy());
+            match &app.cfg.agent.model {
+                Some(m) => format!(
+                    "{bin} --model {} {}",
+                    crate::iterm::shell_quote(m),
+                    crate::iterm::shell_quote(&task)
+                ),
+                None => format!("{bin} {}", crate::iterm::shell_quote(&task)),
+            }
+        }
         "codex" => format!("codex {}", crate::iterm::shell_quote(&task)),
         other => {
             return Err(bad(format!(
@@ -1450,11 +1453,29 @@ async fn agent_live<I: Iterm + Clone + 'static>(
     Json(serde_json::json!({ "live": crate::agent::live_session() }))
 }
 
-/// Take the live agent session over in an iTerm tab (stops the hidden one first), or open a new
+/// Select the live agent tab (migrates a legacy hidden session first), or open a new
 /// interactive one. Remote Control stays on, so the Claude app keeps working too.
 async fn agent_attach<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
 ) -> Result<Json<serde_json::Value>, Err> {
+    if let Some(existing) = app
+        .watcher
+        .iterm
+        .list_sessions()
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .find(|s| crate::agent::is_orchestrator_tab(&s.name))
+    {
+        app.watcher
+            .iterm
+            .select_session(&existing.id)
+            .await
+            .map_err(internal)?;
+        return Ok(Json(
+            serde_json::json!({ "pane": existing.id, "selected": true }),
+        ));
+    }
     let live = crate::agent::stop_live().await;
     let cmd = crate::agent::attach_command(&app.cfg, live.as_ref().map(|l| l.session_id.as_str()))
         .map_err(internal)?;

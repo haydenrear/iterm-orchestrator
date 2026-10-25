@@ -153,7 +153,7 @@ prompt = "periodic_check"
 
 [[schedule]]
 name = "daily"
-at = "21:00"                  # local; a slot missed while the Mac slept runs on wake
+at = "21:00"                  # local; prior-day slots are skipped; no morning catch-up
 prompt = "daily_rundown"      # also does the per-project reviews: one session
 resets = ["check"]            # the 21:00 session covers that slot's check
 ```
@@ -249,3 +249,11 @@ src/snapshot.rs src/hooks.rs src/reminders.rs src/brain.rs src/contact.rs src/re
   makes the real call.
 - Spawned agents are capped by `policy.max_spawned_per_day` (6); `policy.spawn_agents = false`
   turns them into recommendations.
+
+Scheduled Remote Control runs open a visible iTerm tab. Each new run replaces previous
+`iterm-orchestrator` tabs; `attach` selects the open tab. The daemon restores a missing
+tab at startup and checks again every minute. Daily rundowns run at 21:00 local time;
+a missed night is skipped rather than sent the next morning.
+
+Claude launches prefer the native `~/.local/bin/claude` installation, so an older
+Homebrew copy cannot shadow a successful `claude update`.
