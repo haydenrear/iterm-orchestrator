@@ -1,0 +1,91 @@
+{
+  "current_dir": null,
+  "desired_dir": "desired",
+  "promotion": {
+    "close_command": "tla-spec-dev --spec-root specs close ticket 3-rundown-remote-control",
+    "on_close": "promote ticket desired/ onto project current/ (removing only seeded paths this ticket dropped, preserving unseeded current-only paths) and merge Test Graph artifacts into project specs/",
+    "worktree": "deferred"
+  },
+  "results_dir": "results",
+  "schema_version": "tla-spec-dev.ticket-workflow.v1",
+  "seed_manifest": {
+    "desired": [
+      "Attention.cfg",
+      "Attention.tla",
+      "Core.tla",
+      "Internal.cfg",
+      "Internal.tla",
+      "README.md",
+      "__init__.py",
+      "docs/session_state_machine.dot",
+      "docs/session_state_machine.png",
+      "spec_manifest.yaml"
+    ],
+    "desired_sha256": {
+      "Attention.cfg": "0fc402ed4f0d017113831edb09266a6fc22c22c45d73b1f092ed4764342c62a6",
+      "Attention.tla": "74c9c50c0412ff54967769da76a54575e117ec343610360ba4c24197db7822fe",
+      "Core.tla": "0d1808c65fab44ace58176af965f53752b3f8e2ad40fb7b3fee2edea049f01a0",
+      "Internal.cfg": "9f2390ae6ddb4d9cea493f68b4e0f584525a62bc384c9b59d9cb238bd8cc70c8",
+      "Internal.tla": "ffcc2cf2b399ce4032e4c8eeb3f9bed85e2cd40a8c6d122f3affd29845d9d7a0",
+      "README.md": "1e08b1666209c165acc1690ac773e5c1885b07752532e77b33b7508213b34b93",
+      "__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "docs/session_state_machine.dot": "9222a234934fe973d93466c62f7083b391c649f5e9602b0fc60e4f229b57df1d",
+      "docs/session_state_machine.png": "a9f7c837185de3243f4310a7ab4478680b7550eba4dd093641de164b925fff43",
+      "spec_manifest.yaml": "5b8f7442a8e991b9659221a4a120d8c95606f33869a613b62eb113665f46171d"
+    },
+    "excluded": [
+      "tests/test_current_ticket_workflow.py"
+    ],
+    "note": "Paths seeded from project current/ into this ticket workspace. Promotion may remove a project current/ path only if it appears here and the ticket dropped it; paths absent from this list were never offered to the ticket and are preserved.",
+    "source": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/current"
+  },
+  "source_current": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/current",
+  "source_project_desired": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/desired_program_model",
+  "status": "active",
+  "testgraph_dir": "testgraph",
+  "ticket": {
+    "acceptance": {
+      "assertions": [
+        "The production slice refines to the current model.",
+        "The current model advances toward the desired model."
+      ],
+      "commands": [
+        "python scripts/run_tlc_or_project_specific_check.py"
+      ],
+      "evidence": []
+    },
+    "current_increment": {
+      "adapters": [
+        "ReplaceWithAdapter"
+      ],
+      "graph_after_unit_pass": [
+        "replace.with.graph.node"
+      ],
+      "model_actions": [
+        "ReplaceWithDesiredAction"
+      ],
+      "model_state": [
+        "replace_with_state_field"
+      ],
+      "unit_tests": [
+        "pytest specs/current/tests"
+      ]
+    },
+    "depends_on": [],
+    "desired_actions": [
+      "ReplaceWithDesiredAction"
+    ],
+    "id": "3-rundown-remote-control",
+    "implementation_scope": [
+      "Replace with implementation surfaces"
+    ],
+    "objective": "Describe the behavior change in program terms. Name the resource or state boundary that must become true, not only the implementation file.",
+    "status": "next",
+    "title": "Visible Remote Control rundown tabs"
+  },
+  "ticket_dir": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/tickets/3-rundown-remote-control",
+  "ticket_id": "3-rundown-remote-control",
+  "ticket_index": 0,
+  "ticket_plan": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/desired_program_model/ticket_plan.yaml",
+  "ticket_root": "/Users/hayde/IdeaProjects/iterm-orchestrator-3-rundown-remote-control/specs/tickets"
+}
