@@ -50,7 +50,7 @@ pub struct Config {
 }
 
 /// One scheduled agent run. Exactly one of `every` (a duration, e.g. "1h") or `at` (local
-/// "HH:MM", daily; a slot missed while the Mac slept runs on wake) is set.
+/// "HH:MM", daily; slots from prior days are skipped) is set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ScheduleSpec {

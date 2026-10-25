@@ -35,3 +35,7 @@ Close-out of an open tab, when the user says yes to it (in this session or later
 3. `send_to_pane` the close-out prompt (`read_prompt self_improvement_query`) to the resumed tab, and read the answer back with `read_transcript` once it stops.
 4. Write OUTCOME/DANGLING/DEFECTS/FRICTION/PROPOSALS into the project's `sessions.md` (merge into pain-points/candidates as in step 1), then `record_harvest`. If it refuses with "already harvested", still write the notes and say so (issue #1).
 5. `decide_session close` with the user's yes as the note, then `close_pane` the resumed tab.
+
+This run is open in an iTerm tab with Remote Control. Leave it open after the summary
+so the user can reply here. The next scheduled run replaces previous orchestrator tabs
+automatically; do not count them as unfinished project work or ask to harvest them.

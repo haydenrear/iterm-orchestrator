@@ -4,7 +4,7 @@
 //! per run: with `agent.mode = "remote"` it is a Remote Control session the user can continue
 //! from the Claude app, replaced by the next run. `agent.max_runs_per_day` caps the sessions.
 //! The last start of each schedule is kept in the ledger's kv table, so a restart neither repeats
-//! nor skips a run; a daily slot missed while the Mac slept runs on wake. `self-improvement/` is
+//! nor skips a run; daily runs never catch up a prior day’s slot. `self-improvement/` is
 //! committed after each run and whenever it has been quiet for two minutes.
 
 use anyhow::{anyhow, Result};
@@ -47,6 +47,9 @@ pub fn due(
         let t = NaiveTime::parse_from_str(at, "%H:%M")
             .map_err(|e| anyhow!("schedule {}: bad at {at:?} (HH:MM): {e}", spec.name))?;
         let slot = last_slot(t, now);
+        if slot.date_naive() != now.date_naive() {
+            return Ok(false);
+        }
         return Ok(match last {
             Some(l) => l < slot,
             // Never ran: only tonight's slot counts, so a fresh install at noon waits for 21:00.
@@ -118,9 +121,6 @@ pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<
         .filter(|s| s.enabled)
         .cloned()
         .collect();
-    if specs.is_empty() {
-        return;
-    }
     for s in &specs {
         if let Err(e) = due(s, None, Local::now()) {
             tracing::error!("{e:#}");
@@ -128,8 +128,18 @@ pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     let mut last_commit_check = std::time::Instant::now();
+    let mut last_tab_check = None;
     loop {
         tick.tick().await;
+        if last_tab_check
+            .map(|t: std::time::Instant| t.elapsed().as_secs() >= 60)
+            .unwrap_or(true)
+        {
+            last_tab_check = Some(std::time::Instant::now());
+            if let Err(e) = crate::agent::ensure_remote_tab(&cfg, &watcher.iterm).await {
+                tracing::warn!("restore orchestrator tab: {e:#}");
+            }
+        }
         if last_commit_check.elapsed().as_secs() >= 60 {
             last_commit_check = std::time::Instant::now();
             commit_if_quiet(&cfg);
@@ -204,7 +214,7 @@ pub async fn run_schedule<I: Iterm + Clone + 'static>(
         ..Default::default()
     };
     let r = if cfg.agent.mode == "remote" && cfg.agent.provider == "claude" {
-        crate::agent::run_remote(cfg, &task, spec.timeout_secs, &opts).await
+        crate::agent::run_remote(cfg, &watcher.iterm, &task, spec.timeout_secs, &opts).await
     } else {
         run_once(cfg, &task, spec.timeout_secs, &opts).await
     };
@@ -374,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn daily_waits_for_its_slot_and_catches_up_once() {
+    fn daily_waits_for_tonight_and_never_catches_up_in_the_morning() {
         let s = daily();
         // fresh install at noon: wait for 21:00
         assert!(!due(&s, None, local(2026, 10, 24, 12, 0)).unwrap());
@@ -384,9 +394,11 @@ mod tests {
         assert!(!due(&s, Some(ran), local(2026, 10, 24, 23, 0)).unwrap());
         assert!(!due(&s, Some(ran), local(2026, 10, 25, 8, 0)).unwrap());
         assert!(due(&s, Some(ran), local(2026, 10, 25, 21, 1)).unwrap());
-        // asleep through last night's slot: runs on wake, once
+        // asleep through last night's slot: wait for tonight
         let before = local(2026, 10, 24, 20, 0);
-        assert!(due(&s, Some(before), local(2026, 10, 25, 7, 30)).unwrap());
+        assert!(!due(&s, Some(before), local(2026, 10, 25, 7, 30)).unwrap());
+        assert!(!due(&s, Some(before), local(2026, 10, 25, 9, 0)).unwrap());
+        assert!(due(&s, Some(before), local(2026, 10, 25, 21, 0)).unwrap());
         assert!(!due(
             &s,
             Some(local(2026, 10, 25, 7, 30)),

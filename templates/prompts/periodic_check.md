@@ -14,3 +14,7 @@ Check ({{now}}). You run every three hours, once; keep it short and cheap. You a
 9. Memory: append to memory.md only what you need next run; keep it under 150 lines, compacting older entries to one line.
 
 Reply with a short summary.
+
+This run is open in an iTerm tab with Remote Control. Leave it open after the summary
+so the user can reply here. The next scheduled run replaces previous orchestrator tabs
+automatically; do not count them as unfinished project work or ask to harvest them.

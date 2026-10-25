@@ -289,6 +289,22 @@ catch:
       - "src/codex.rs tests::a_turn_that_never_ended_stops_pinning_the_tab"
     skill_change: none
 
+  - id: ITO-ISSUE-3-CLAUDE
+    summary: "launchd selected Claude 2.1.187 despite native 2.1.310 being installed"
+    anchor: UNMODELED/claude-binary-resolution
+    channel: daemon-log
+    fixed_by: src/agent.rs claude_bin and src/install.rs launchd PATH
+    pinned_by: agent::tests::remote_tab_lifecycle
+    skill_change: none
+
+  - id: ITO-ISSUE-3-DAILY
+    summary: "A missed nightly slot ran a daily rundown the next morning"
+    anchor: UNMODELED/daily-catch-up
+    channel: unit-test
+    fixed_by: src/schedule.rs due skips prior-day slots
+    pinned_by: schedule::tests::daily_waits_for_tonight_and_never_catches_up_in_the_morning
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
@@ -411,3 +427,15 @@ skill_changes_proposed:
     path: "skills/spec-double-2/scripts/run_tlc.sh"
     hit: "SKILL.md says every TLC run gets a hard 120 s external timeout, but run_tlc.sh runs tlc2 with no timeout; an over-budget model ran past 200 s until killed (2026-10-24)."
     proposed: "wrap the tlc2/java invocation in `timeout ${TLC_SECONDS:-120}` (or a perl alarm where coreutils timeout is missing, as on macOS)"
+
+issue_3_coverage:
+  - kind: REACH
+    anchor: Rundown.Restore
+    channel: fake-iterm
+    pin: agent::tests::remote_tab_lifecycle
+    evidence: restore, dedupe, replacement, unrelated panes, remote command and headless opt-out
+  - kind: BLIND
+    anchor: Rundown.Check
+    channel: fake-iterm
+    pin: issue-3
+    evidence: real Claude Remote Control authentication and iTerm UI require host smoke validation
