@@ -9,8 +9,13 @@
 //!   tailed: a user turn becomes `UserPromptSubmit`, a finished or aborted turn becomes `Stop`.
 //!
 //! A tab is matched to a thread by cwd, then by the tab's process start time against the thread's
-//! creation (a tab that started the thread), else by recent activity; a binding moves when the tab
-//! is working, its thread is still, and another candidate in the same cwd is moving (`/resume`).
+//! creation (a tab that started the thread), else by recent activity. A binding moves when the tab
+//! runs a new Codex process, or when the tab is working, its thread is between turns and still,
+//! and another candidate in the same cwd is moving (`/resume`, which Codex refuses mid-turn).
+//!
+//! Codex hooks run inside the shared app-server, so the `ITERM_SESSION_ID` they carry is the tab
+//! that started the app-server, not the tab showing the thread: a hook never binds a tab. The
+//! watcher routes it by thread id to the tab bound here (`pane_of`).
 //! Without a state database (older Codex, the test container without one) rollouts are found by
 //! walking `sessions/` and reading their `session_meta`.
 
@@ -114,7 +119,7 @@ fn threads_from_db(db: &Path, since: DateTime<Utc>) -> anyhow::Result<Vec<CodexT
         branch = pick("git_branch", "NULL"),
         source = pick("source", "''"),
         created = pick("created_at_ms", "created_at"),
-        updated = pick("updated_at_ms", "updated_at"),
+        updated = updated_col(&has),
         f = filters.join(" AND "),
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -135,6 +140,17 @@ fn threads_from_db(db: &Path, since: DateTime<Utc>) -> anyhow::Result<Vec<CodexT
         .filter_map(Result::ok)
         .filter(|t| t.updated >= since)
         .collect())
+}
+
+/// The thread's last update in ms. Rows written before a Codex upgrade can carry a NULL or stale
+/// `updated_at_ms` beside a current `updated_at` (seconds): take the later of the two, or a busy
+/// thread drops out of the index and its tab binds to an idle sibling.
+fn updated_col(has: &dyn Fn(&str) -> bool) -> String {
+    match (has("updated_at_ms"), has("updated_at")) {
+        (true, true) => "MAX(COALESCE(updated_at_ms, 0), CASE WHEN COALESCE(updated_at, 0) > 100000000000 THEN updated_at ELSE COALESCE(updated_at, 0) * 1000 END)".into(),
+        (true, false) => "updated_at_ms".into(),
+        _ => "updated_at".into(),
+    }
 }
 
 fn threads_from_rollouts(home: &Path, since: DateTime<Utc>) -> Vec<CodexThread> {
@@ -317,12 +333,38 @@ pub fn read_new(path: &str, offset: Option<u64>) -> (Vec<String>, u64) {
     (lines, from + last_nl as u64 + 1)
 }
 
+/// Whether the rollout's last turn is still open (started, not finished or aborted). Reads the
+/// tail only.
+pub fn turn_open(path: &str) -> bool {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (lines, _) = read_new(path, Some(len.saturating_sub(1 << 20)));
+    lines
+        .iter()
+        .filter_map(|l| parse_line(l))
+        .last()
+        .map(|e| matches!(e, RolloutEvent::Prompt(_)))
+        .unwrap_or(false)
+}
+
+/// Two observations of a tab's process start time name the same process. Unknown on either side
+/// is not evidence of a new one.
+fn same_process(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= chrono::Duration::seconds(5),
+        _ => true,
+    }
+}
+
 /// Where a tab's binding stands.
 #[derive(Debug, Clone)]
 pub struct Binding {
     pub thread: CodexThread,
     pub how: &'static str,
     pub offset: u64,
+    /// Start time of the Codex process the tab was running when bound.
+    pub proc_started: Option<DateTime<Utc>>,
+    /// The bound thread has a turn in progress; Codex refuses `/resume` until it ends.
+    pub in_turn: bool,
 }
 
 /// Per-tab Codex state kept by the watcher.
@@ -347,6 +389,12 @@ impl Tracker {
         &self.threads
     }
 
+    #[cfg(test)]
+    pub fn set_threads(&mut self, threads: Vec<CodexThread>) {
+        self.threads = threads;
+        self.refreshed = Some(std::time::Instant::now());
+    }
+
     /// Bind (or re-bind) a Codex tab and return the events since the last call. A new binding
     /// returns `None` for the events and the caller announces it as a SessionStart.
     pub fn sync(
@@ -364,35 +412,49 @@ impl Tracker {
             .collect();
         let threads = self.threads().to_vec();
         let current = self.bindings.get(pane).cloned();
+        // `/resume`: the tab left its thread for another one, which the start time cannot name.
+        let mut resumed = false;
+        let now = Utc::now();
+        let fresh = |b: &Binding| {
+            threads
+                .iter()
+                .find(|t| t.id == b.thread.id)
+                .map(|t| t.updated)
+                .unwrap_or(b.thread.updated)
+        };
         let rebind = match &current {
             None => true,
-            Some(b) if b.how == "hook" => false,
             Some(b) if b.thread.cwd != cwd => true,
+            // A new Codex process in the tab: decide again. The start time is derived from
+            // `ps etime` each poll, so it jitters by a second or so for the same process.
+            Some(b) if !same_process(b.proc_started, proc_started) => true,
+            // Mid-turn the thread is still this tab's, however long a tool call keeps it quiet
+            // (bounded: a turn that died without an end line must not pin the tab forever).
+            Some(b) if b.in_turn && now - fresh(b) < chrono::Duration::minutes(30) => false,
             // Working, its thread still for a minute, another same-cwd thread moving: /resume.
             Some(b) => {
-                let now = Utc::now();
-                let fresh = threads
-                    .iter()
-                    .find(|t| t.id == b.thread.id)
-                    .map(|t| t.updated)
-                    .unwrap_or(b.thread.updated);
-                working
+                let fresh = fresh(b);
+                resumed = working
                     && now - fresh > chrono::Duration::seconds(60)
                     && threads.iter().any(|t| {
                         t.id != b.thread.id
                             && t.cwd == cwd
                             && !taken.contains(&t.id)
                             && now - t.updated < chrono::Duration::seconds(30)
-                    })
+                    });
+                resumed
             }
         };
         if rebind {
-            let (t, how) = choose_thread(cwd, proc_started, &threads, &taken)?;
-            if current
-                .as_ref()
-                .map(|b| b.thread.id == t.id)
-                .unwrap_or(false)
-            {
+            let (t, how) = if resumed {
+                let mut away = taken.clone();
+                away.extend(current.as_ref().map(|b| b.thread.id.clone()));
+                choose_thread(cwd, None, &threads, &away).map(|(t, _)| (t, "resumed"))?
+            } else {
+                choose_thread(cwd, proc_started, &threads, &taken)?
+            };
+            if let Some(b) = self.bindings.get_mut(pane).filter(|b| b.thread.id == t.id) {
+                b.proc_started = proc_started;
                 return self.events(pane);
             }
             let (_, offset) = read_new(&t.rollout_path, None);
@@ -402,6 +464,8 @@ impl Tracker {
                     thread: t.clone(),
                     how,
                     offset,
+                    proc_started,
+                    in_turn: turn_open(&t.rollout_path),
                 },
             );
             return Some((t.clone(), None));
@@ -409,52 +473,22 @@ impl Tracker {
         self.events(pane)
     }
 
-    /// A Codex hook named the thread this tab is in: authoritative. While hooks report for the
-    /// tab, the rollout is not turned into events (the hooks already deliver them).
-    pub fn adopt(
-        &mut self,
-        pane: &str,
-        thread_id: &str,
-        rollout: &str,
-        cwd: &str,
-    ) -> Option<String> {
-        let prev = self.bindings.get(pane).map(|b| b.thread.id.clone());
-        let thread = self
-            .threads()
+    /// The tab a thread is bound to.
+    pub fn pane_of(&self, thread_id: &str) -> Option<String> {
+        self.bindings
             .iter()
-            .find(|t| t.id == thread_id)
-            .cloned()
-            .unwrap_or_else(|| CodexThread {
-                id: thread_id.into(),
-                rollout_path: rollout.into(),
-                cwd: cwd.into(),
-                title: String::new(),
-                first_user_message: String::new(),
-                git_branch: None,
-                source: String::new(),
-                created: Utc::now(),
-                updated: Utc::now(),
-            });
-        let offset = std::fs::metadata(rollout).map(|m| m.len()).unwrap_or(0);
-        self.bindings.insert(
-            pane.into(),
-            Binding {
-                thread,
-                how: "hook",
-                offset,
-            },
-        );
-        prev.filter(|p| p != thread_id)
+            .find(|(_, b)| b.thread.id == thread_id)
+            .map(|(p, _)| p.clone())
     }
 
     fn events(&mut self, pane: &str) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
         let b = self.bindings.get_mut(pane)?;
-        if b.how == "hook" {
-            return Some((b.thread.clone(), Some(vec![])));
-        }
         let (lines, offset) = read_new(&b.thread.rollout_path, Some(b.offset));
         b.offset = offset;
         let evs: Vec<RolloutEvent> = lines.iter().filter_map(|l| parse_line(l)).collect();
+        if let Some(e) = evs.last() {
+            b.in_turn = matches!(e, RolloutEvent::Prompt(_));
+        }
         Some((b.thread.clone(), Some(evs)))
     }
 
@@ -515,6 +549,156 @@ mod tests {
             "mine"
         );
         assert!(choose_thread("/w/none", None, &ts, &[]).is_none());
+    }
+
+    /// Two threads in one cwd, each with a real rollout. `resumed` was /resume'd elsewhere
+    /// and keeps moving; `mine` is the tab's.
+    fn same_cwd_pair(d: &Path, mine_lines: &[&str]) -> Vec<CodexThread> {
+        let now = Utc::now();
+        let mut ts = vec![];
+        for (id, lines, updated_secs_ago) in [("mine", mine_lines, 600), ("other", &[][..], 5)] {
+            let p = d.join(format!("rollout-{id}.jsonl"));
+            std::fs::write(
+                &p,
+                lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+            )
+            .unwrap();
+            let mut t = thread(id, "/w/app", 300, 0);
+            t.rollout_path = p.to_string_lossy().into_owned();
+            t.updated = now - chrono::Duration::seconds(updated_secs_ago);
+            ts.push(t);
+        }
+        ts
+    }
+
+    const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_trigger":"user"}}}"#;
+    const DONE: &str =
+        r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"ok"}}"#;
+
+    #[test]
+    fn a_thread_mid_turn_keeps_its_tab_however_quiet() {
+        let d = tempfile::tempdir().unwrap();
+        let ts = same_cwd_pair(d.path(), &[STARTED]);
+        let started = Some(Utc::now() - chrono::Duration::minutes(301));
+        let mut tr = Tracker::default();
+        tr.set_threads(ts.clone());
+        let (t, evs) = tr.sync("P", "/w/app", started, false).unwrap();
+        assert_eq!((t.id.as_str(), evs.is_none()), ("mine", true));
+        assert!(
+            tr.bindings["P"].in_turn,
+            "the open turn is read from the rollout tail"
+        );
+        // A ten-minute cargo build: the tab is working, `mine` is still, `other` moves.
+        assert_eq!(tr.sync("P", "/w/app", started, true).unwrap().0.id, "mine");
+        // The turn ends; the user /resumes `other` in this tab and it moves while `mine` is still.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&ts[0].rollout_path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(f, "{DONE}").unwrap();
+        let (_, evs) = tr.sync("P", "/w/app", started, false).unwrap();
+        assert_eq!(evs.unwrap(), vec![RolloutEvent::TurnEnd(Some("ok".into()))]);
+        assert!(!tr.bindings["P"].in_turn);
+        assert_eq!(tr.sync("P", "/w/app", started, true).unwrap().0.id, "other");
+    }
+
+    #[test]
+    fn the_same_process_seen_again_keeps_its_binding() {
+        // `ps etime` has whole seconds; Utc::now() - etime moves a little every poll.
+        let d = tempfile::tempdir().unwrap();
+        let ts = same_cwd_pair(d.path(), &[DONE]);
+        let started = Utc::now() - chrono::Duration::minutes(301);
+        let mut tr = Tracker::default();
+        tr.set_threads(ts);
+        assert_eq!(
+            tr.sync("P", "/w/app", Some(started), false).unwrap().0.id,
+            "mine"
+        );
+        // The user /resumes `other`; the next polls see the same process a second or so off.
+        assert_eq!(
+            tr.sync("P", "/w/app", Some(started), true).unwrap().0.id,
+            "other"
+        );
+        for jitter_ms in [400, -900, 1300] {
+            let seen = Some(started + chrono::Duration::milliseconds(jitter_ms));
+            let (t, evs) = tr.sync("P", "/w/app", seen, false).unwrap();
+            assert_eq!(
+                (t.id.as_str(), evs.is_some()),
+                ("other", true),
+                "jitter {jitter_ms}ms"
+            );
+        }
+        // Start time unknown this poll (foreground was a Codex child): not a new process either.
+        assert!(tr.sync("P", "/w/app", None, false).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_turn_that_never_ended_stops_pinning_the_tab() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ts = same_cwd_pair(d.path(), &[STARTED]);
+        let started = Some(Utc::now() - chrono::Duration::minutes(301));
+        let mut tr = Tracker::default();
+        tr.set_threads(ts.clone());
+        assert_eq!(tr.sync("P", "/w/app", started, false).unwrap().0.id, "mine");
+        assert!(tr.bindings["P"].in_turn);
+        // The turn died without an end line and `mine` has been still for 45 minutes.
+        ts[0].updated = Utc::now() - chrono::Duration::minutes(45);
+        tr.set_threads(ts);
+        assert_eq!(tr.sync("P", "/w/app", started, true).unwrap().0.id, "other");
+    }
+
+    #[test]
+    fn a_new_codex_process_in_the_tab_decides_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ts = same_cwd_pair(d.path(), &[STARTED]);
+        let first = Some(Utc::now() - chrono::Duration::minutes(301));
+        let mut tr = Tracker::default();
+        tr.set_threads(ts.clone());
+        assert_eq!(tr.sync("P", "/w/app", first, false).unwrap().0.id, "mine");
+        // The user quit Codex mid-turn and started a new one, which created `other` just now.
+        ts[1].created = Utc::now() - chrono::Duration::seconds(10);
+        tr.set_threads(ts);
+        let again = Some(Utc::now() - chrono::Duration::seconds(12));
+        let (t, evs) = tr.sync("P", "/w/app", again, false).unwrap();
+        assert_eq!((t.id.as_str(), evs.is_none()), ("other", true));
+        assert_eq!(tr.pane_of("other").as_deref(), Some("P"));
+        assert_eq!(tr.pane_of("mine"), None);
+        // Same process, same thread: no new binding.
+        assert!(tr.sync("P", "/w/app", again, false).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_stale_updated_at_ms_does_not_hide_a_busy_thread() {
+        let d = tempfile::tempdir().unwrap();
+        let c = rusqlite::Connection::open(d.path().join("state_5.sqlite")).unwrap();
+        c.execute_batch(
+            "CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER);",
+        )
+        .unwrap();
+        let now = Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO threads VALUES ('busy', '/r/b.jsonl', '/w/app', ?1, ?2, NULL, NULL)",
+            rusqlite::params![now - 86400 * 5, now - 30],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO threads VALUES ('idle', '/r/i.jsonl', '/w/app', ?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                now - 86400 * 4,
+                now - 86400,
+                (now - 86400 * 4) * 1000,
+                (now - 86400) * 1000
+            ],
+        )
+        .unwrap();
+        drop(c);
+        let ts = user_threads(d.path(), Utc::now() - chrono::Duration::days(30));
+        assert_eq!(
+            ts.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["busy", "idle"]
+        );
+        assert!(Utc::now() - ts[0].updated < chrono::Duration::minutes(1));
     }
 
     #[test]

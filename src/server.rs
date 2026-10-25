@@ -213,6 +213,7 @@ async fn hook<I: Iterm + Clone + 'static>(
                 .cloned()
                 .unwrap_or_default(),
             payload,
+            agent: None,
         }
     };
     let ev = AgentEvent::from_envelope(&env, Utc::now());
@@ -572,13 +573,11 @@ async fn transcript<I: Iterm + Clone + 'static>(
             .and_then(|r| r.transcript_path.clone());
         match by_id {
             Some(p) => Some(p),
-            None => {
-                resolve_pane(&panes, &q.session).and_then(|p| {
-                    p.transcript_path
-                        .clone()
-                        .or_else(|| book.by_pane(&p.id).and_then(|r| r.transcript_path.clone()))
-                })
-            }
+            None => resolve_pane(&panes, &q.session).and_then(|p| {
+                p.transcript_path
+                    .clone()
+                    .or_else(|| book.by_pane(&p.id).and_then(|r| r.transcript_path.clone()))
+            }),
         }
     };
     let Some(path) = path else {

@@ -57,6 +57,20 @@ UserPrompt(p) ==
   /\ decision' = [decision EXCEPT ![p] = IF Go(sess[p], "active") = "active" THEN AfterActive(@) ELSE @]
   /\ UNCHANGED <<up, everCompleted, marker, signal, act, badWrite, harvests>>
 
+\* @action AgentActivity
+\* @layer internal
+\* @controllability unit_direct
+\* Tool use, a notification or SessionStart from the session running in the tab: a Claude hook
+\* from the tab terminal's foreground agent, or Codex rollout lines / hooks routed by thread to
+\* the tab bound to it. An inactive or closed session is back, on the same record. Hooks from
+\* child agents that inherited the tab id never reach here (UNMODELED/hook-routing: the model
+\* has one session per pane, so it assumes every hook lands on its own pane).
+AgentActivity(p) ==
+  /\ up[p]
+  /\ sess' = [sess EXCEPT ![p] = Go(@, "active")]
+  /\ decision' = [decision EXCEPT ![p] = IF Go(sess[p], "active") = "active" THEN AfterActive(@) ELSE @]
+  /\ UNCHANGED <<up, busy, recent, everCompleted, marker, signal, act, badWrite, harvests>>
+
 \* @action QuietPeriod
 \* @layer internal
 \* @controllability unit_direct
@@ -167,7 +181,7 @@ Reopen(p) ==
 
 Next ==
   \E p \in Panes :
-    \/ UserPrompt(p) \/ QuietPeriod(p)
+    \/ UserPrompt(p) \/ AgentActivity(p) \/ QuietPeriod(p)
     \/ PaneClosed(p) \/ SessionEnd(p) \/ Harvest(p) \/ Reopen(p)
     \/ \E c \in BOOLEAN : Stop(p, c)
     \/ \E d \in Decisions : Decide(p, d)

@@ -199,6 +199,96 @@ catch:
       - "manual: 600 /sessions/:id + /transcript calls against the live daemon, 0 timeouts"
     skill_change: none
 
+  # ---- 2026-10-24 (issue #1): sessions marked inactive while still in their tab ----
+  - id: ITO-DF-19
+    summary: "Codex hooks run in Codex's shared app-server, whose ITERM_SESSION_ID is the tab that started it, so every Codex thread's hooks landed on that one tab: Tracker::adopt re-bound the tab to whichever thread fired last and with_session moved the thread's record onto it, deactivating live threads in other tabs ('its tab switched to another Codex thread' / 'its tab moved on to another session') dozens of times an hour."
+    anchor: UNMODELED/hook-routing
+    anchor_note: "the program model has one session per pane and assumes every hook lands on its own pane"
+    channel: user-report
+    channel_note: "issue #1 (the agenda flooded with inactive Codex sessions); the event ledger showed 420 Codex PostToolUse hooks on pane 03B2D437 alternating between threads 01a15424 (that tab) and 01a16ff1 (tab CDD71CE8); the app-server's parent started with 03B2D437's codex"
+    area: "watcher::ingest Codex branch + codex::Tracker::adopt"
+    impact: "false closure prompts for live Codex sessions; a thread's record pointed at the wrong tab, so pane-closed and SessionEnd deactivated the wrong session"
+    fixed_by: "Codex hooks never bind a tab: watcher::ingest routes them by thread to Tracker::pane_of and keeps only activity events (turns come from the rollout); adopt and the `hook` binding removed"
+    pinned_by:
+      - "src/watcher.rs tests::codex_hooks_route_by_thread_not_by_the_app_servers_tab (mutation dropping the routing is caught)"
+      - "test_graph iterm-orchestrator.sessions.stay-bound codex_thread_stays_on_its_own_tab, codex_hooks_deactivate_nothing"
+    skill_change: none
+
+  - id: ITO-DF-20
+    summary: "Child `claude` processes (a `claude -p` probe, forks) started from inside a session inherit its ITERM_SESSION_ID; their hooks bound to the parent's tab, folded the tab's provisional record into the child, and deactivated whatever lived there, while the tab's real session (started before the plugin, so without hooks) got no record. SessionEnd also deactivated the newest record on the pane rather than the session that ended."
+    anchor: UNMODELED/hook-routing
+    channel: user-report
+    channel_note: "issue #1 follow-up: pane E1B1688D had records d34450cf (bound 18:15:31, cwd .../scratchpad/permprobe/home), a3de0dce, cdd97537 and pane:E1B1688D; the real session 71c7d564 had none"
+    area: "main::hook_relay (pane from env only), watcher::ingest / with_session, agent::clean_claude_env (daemon children kept the tab id)"
+    fixed_by: "the relay reports the agent process (hooks::find_agent: nearest claude/codex ancestor, its tty and foreground flag); watcher::ingest drops hooks whose agent is not the foreground job of the pane's tty (AgentEvent::runs_in), recorded as hook_child; SessionEnd deactivates the session it names; the daemon and its children drop ITERM_SESSION_ID"
+    pinned_by:
+      - "src/hooks.rs tests::finds_the_agent_behind_a_hook, tests::a_hook_runs_in_a_pane_only_from_its_foreground_agent"
+      - "src/watcher.rs tests::a_child_claude_never_binds_to_the_parents_tab (mutation disabling the guard is caught)"
+      - "test_graph iterm-orchestrator.sessions.stay-bound children_have_no_record, parent_keeps_its_tab"
+    pin_note: "the process walk itself (ps, setsid'd tool shells having no tty) is only exercised on the Mac; verified by hand: a Bash-tool shell under claude reports tty ?? while claude is S+ on ttys005"
+    skill_change: none
+
+  - id: ITO-DF-21
+    summary: "On the /resume branch of Tracker::sync, choose_thread's start-time rule could hand the tab straight back to the still thread it had just decided the tab left; and a long tool call (thread quiet > 60 s mid-turn) while another same-cwd thread moved re-bound the tab away from a thread still running in it."
+    anchor: UNMODELED/codex-binding
+    channel: unit-test
+    channel_note: "codex::tests::a_thread_mid_turn_keeps_its_tab_however_quiet failed on its last assertion while writing it"
+    area: "codex::Tracker::sync"
+    fixed_by: "the /resume branch excludes the current thread and picks by recency; a binding with an open turn (read from the rollout tail, then from tailed events) is not moved; a new Codex process in the tab (process start time changed) decides again"
+    pinned_by:
+      - "src/codex.rs tests::a_thread_mid_turn_keeps_its_tab_however_quiet, tests::a_new_codex_process_in_the_tab_decides_again"
+    skill_change: none
+
+  - id: ITO-DF-22
+    summary: "A Stop (hook or Codex task_complete) for an inactive or closed session left it inactive: only prompts and tool-use events revived a session, so a resumed session that only finished a turn stayed on the agenda."
+    anchor: Internal.AgentActivity
+    channel: requirements-review
+    channel_note: "issue #1 follow-up: new activity in an inactive or closed session must bring the same record back"
+    area: "watcher::ingest session update"
+    fixed_by: "any event but SessionEnd for a non-live record first transitions it to active (closure cleared unless keep), then applies the event"
+    pinned_by:
+      - "src/watcher.rs tests::new_activity_brings_the_same_record_back (mutation disabling the revival is caught)"
+      - "test_graph iterm-orchestrator.sessions.stay-bound claude_prompt_revives_the_same_record, codex_resume_revives_the_same_record"
+      - "TLC Internal (AgentActivity added; InternalInvariant holds)"
+    skill_change: none
+
+  - id: ITO-DF-23
+    summary: "After the 18:31 daemon restart, tab 03B2D437 bound to 01a15908 (the thread its codex process created on 10-20, last updated 10-23) by start time, although 01a15424 was being written in that tab at that moment; the 18:35 restart bound 01a15424 and deactivated 01a15908."
+    anchor: UNMODELED/codex-binding
+    channel: user-report
+    channel_note: "issue #1 evidence (session records 01a15908 / 01a15424, events codex_bound 18:31:36 and 18:35:53)"
+    area: "codex::threads_from_db"
+    cause_status: suspected
+    cause_note: "choose_thread can only pick 01a15908 if 01a15424 was missing from the index or its updated time was stale; the current database is consistent, so the cause could not be confirmed. Suspected: a NULL/stale updated_at_ms beside a current updated_at"
+    fixed_by: "hardening: the index takes the later of updated_at_ms and updated_at"
+    pinned_by:
+      - "src/codex.rs tests::a_stale_updated_at_ms_does_not_hide_a_busy_thread"
+    skill_change: none
+
+  - id: ITO-DF-24
+    summary: "The PR's own 'new Codex process' rebind compared the tab process start time for equality, but it is Utc::now() - ps etime (whole seconds), so it changed every poll: every Codex tab re-ran choose_thread each poll, skipping the mid-turn guard and undoing a /resume (ping-pong, each flip a SessionInactive). The start time could also be a Codex child's, since inspect_tty picks the last foreground process."
+    anchor: UNMODELED/codex-binding
+    channel: code-review
+    channel_note: "/code-review of PR #4 before merge; the unit tests reused one fixed start time and the fake backend has a fixed started_at"
+    area: "codex::Tracker::sync, watcher::poll_once codex_sync call"
+    fixed_by: "same_process: start times within 5 s (unknown is not a new process); start time passed only when the foreground command is codex"
+    pinned_by:
+      - "src/codex.rs tests::the_same_process_seen_again_keeps_its_binding (mutation restoring equality is caught)"
+    skill_change: none
+
+  - id: ITO-DF-25
+    summary: "Review findings on the same PR: an idle Notification hook revived a closed session and cleared the user's decision (through both the new revival and the older activity branch); claude inside tmux/screen in a tab was dropped as a child (its tty is the multiplexer's); a turn that died without an end line pinned the tab forever; the relay spawned one ps per ancestor on every tool call."
+    anchor: Internal.AgentActivity
+    channel: code-review
+    channel_note: "/code-review of PR #4 before merge"
+    area: "watcher::ingest, hooks::runs_in / find_agent / ps_table, codex::Tracker::sync"
+    fixed_by: "Notification never revives a non-live record and the older branch applies to live records only; the relay flags TMUX/STY and runs_in then skips the tty match; the mid-turn guard lapses after 30 quiet minutes; one ps -axo snapshot per hook"
+    pinned_by:
+      - "src/watcher.rs tests::new_activity_brings_the_same_record_back (Notification case)"
+      - "src/hooks.rs tests::a_hook_runs_in_a_pane_only_from_its_foreground_agent (tmux cases), tests::ps_table_reads_this_process"
+      - "src/codex.rs tests::a_turn_that_never_ended_stops_pinning_the_tab"
+    skill_change: none
+
 reach:
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
@@ -286,6 +376,14 @@ blind:
       - "disk_report sizes on a real machine (the container has none of the caches)"
     why: "fixture construction: the testbed has no Claude login, GitHub or Codex app-server"
 
+  - case: "test_graph iterm-orchestrator.sessions.stay-bound (2026-10-24, issue #1)"
+    passes: true
+    could_not_have_caught:
+      - "the relay's process walk: the node posts the `agent` field the relay would send; ps output, setsid'd tool shells and foreground process groups are real only on the Mac"
+      - "a real Codex app-server delivering hooks (and which hook events Codex trusts); the node posts them"
+      - "older relays (the generated install.rs shell script) that send no `agent`: they still bind by pane id, so children behind them still misbind"
+    why: "fixture construction: no real processes, terminals or Codex app-server in the container"
+
 instrument_defects:
   - id: ITO-TG-01
     summary: "test_graph helper api() JSON-decoded every reply; /hook answers plain `ok`, so iterm-orchestrator.session.lifecycle errored on a working daemon."
@@ -296,6 +394,12 @@ instrument_defects:
     summary: "FakeIterm::open_tab numbered new tabs len+1, so after a tab closed the next id could collide with a live one."
     red_was_about: "the instrument (found while writing agents.spawned / reopen-after-restart, before it went red)"
     fixed_by: "src/iterm.rs FakeIterm::open_tab numbers past the highest existing FAKE id"
+
+  - id: ITO-TG-03
+    summary: "iterm-orchestrator.sessions.stay-bound checked `never went inactive` at the end, after the node itself closed both tabs for the revival phase, so it went red on a correct daemon (parent_keeps_its_tab, codex_hooks_deactivate_nothing)."
+    red_was_about: "the instrument, not iterm-orchestrator (session histories in the container showed inactive only at `pane closed`)"
+    fixed_by: "the node captures the history check before it closes the tabs"
+    note: "a --resume-from-node rerun of this node is not meaningful: it is not idempotent over the previous run's panes and records; rerun the graph"
 
 skill_changes_proposed:
   - unit: tla-spec-dev

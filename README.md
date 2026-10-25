@@ -30,7 +30,10 @@ You always take precedence: nothing is typed into a pane that is working or that
 in the last two minutes, and no session is closed without your decision.
 
 Rust, no tmux, no ACP. iTerm2 through AppleScript; agents report in through their hooks; pane
-UUIDs equal the UUID in `ITERM_SESSION_ID`, which is how a hook lands on the right pane.
+UUIDs equal the UUID in `ITERM_SESSION_ID`, which is how a hook lands on the right pane. The
+variable is inherited, so a hook binds to a pane only when the agent that fired it is the
+foreground job on that pane's terminal: a `claude -p` run or a fork started from inside a session
+never takes over its tab.
 
 ## The three repos
 
@@ -85,7 +88,11 @@ records itself: its thread index (`~/.codex/state_<n>.sqlite`: every thread with
 cwd, title, first message, branch, including desktop and IDE threads with no tab) and the rollout
 of the thread a tab is showing. A Codex tab is matched to its thread by cwd and by the tab
 process's start time against the thread's creation (else recent activity; a binding moves when
-you `/resume` another thread); new rollout lines become turns exactly like Claude's hooks. So
+the tab runs a new Codex process, or when you `/resume` another thread, never mid-turn); new
+rollout lines become turns exactly like Claude's hooks. Codex hooks run in its shared
+app-server and carry the tab that started it, so they are routed by thread to the tab showing it
+and never move a binding. Any new activity in an inactive or closed session (a prompt, a tool
+call, a finished turn, a resumed thread) makes the same record active again. So
 both get session ids, stops, completion, transcripts, `reopen` (`codex resume <id>`) and
 harvests (`codex exec fork <id> --ephemeral -s read-only`).
 
