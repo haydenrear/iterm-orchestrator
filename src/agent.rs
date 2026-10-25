@@ -80,10 +80,12 @@ fn claude_session_flags(c: &mut Command, cfg: &Config, opts: &RunOpts, mcp: &std
 }
 
 /// Drop the environment a parent Claude Code session leaves behind (`CLAUDECODE`,
-/// `CLAUDE_CODE_*`, notably `CLAUDE_CODE_CHILD_SESSION`, which turns transcript saving off).
+/// `CLAUDE_CODE_*`, notably `CLAUDE_CODE_CHILD_SESSION`, which turns transcript saving off), and
+/// the tab id (`ITERM_SESSION_ID`): what the daemon starts does not run in that tab, and its hooks
+/// must not land there.
 pub fn clean_claude_env(c: &mut Command) {
     for (k, _) in std::env::vars() {
-        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") {
+        if inherited_from_a_session(&k) {
             c.env_remove(k);
         }
     }
@@ -92,10 +94,14 @@ pub fn clean_claude_env(c: &mut Command) {
 /// The same for a std::process::Command (the detached daemon started by `ensure`).
 pub fn clean_claude_env_std(c: &mut std::process::Command) {
     for (k, _) in std::env::vars() {
-        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") {
+        if inherited_from_a_session(&k) {
             c.env_remove(k);
         }
     }
+}
+
+fn inherited_from_a_session(k: &str) -> bool {
+    k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE") || k == "ITERM_SESSION_ID"
 }
 
 fn iterm_orchestrator_bin() -> String {

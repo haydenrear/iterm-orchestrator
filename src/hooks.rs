@@ -1,5 +1,10 @@
 //! Agent hook ingestion. Claude Code (and Codex / Gemini hooks when present) POST their hook
 //! payloads to the daemon together with `ITERM_SESSION_ID`, which pins the event to a pane.
+//!
+//! `ITERM_SESSION_ID` is inherited, so it also reaches agents that are not the tab's own: a
+//! `claude -p` run or a fork started from a tool call, the daemon's own runs, Codex's shared
+//! app-server. The relay therefore also reports the agent process's terminal (`AgentProc`), and
+//! the watcher binds a hook to a tab only when that agent is the tab terminal's foreground job.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,6 +20,102 @@ pub struct HookEnvelope {
     pub pane: String,
     #[serde(default)]
     pub payload: serde_json::Value,
+    /// The agent process that fired the hook; absent from older relays.
+    #[serde(default)]
+    pub agent: Option<AgentProc>,
+}
+
+/// The agent process behind a hook, as the relay found it among its ancestors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentProc {
+    pub pid: u32,
+    /// Controlling terminal (`ttys005`); None when it has none (started by a tool call, by the
+    /// daemon, or by Codex's app-server).
+    #[serde(default)]
+    pub tty: Option<String>,
+    /// In its terminal's foreground process group.
+    #[serde(default)]
+    pub foreground: bool,
+}
+
+/// One process as `ps` reports it.
+#[derive(Debug, Clone)]
+pub struct ProcInfo {
+    pub ppid: u32,
+    pub tty: String,
+    pub stat: String,
+    pub command: String,
+}
+
+fn bare_tty(t: &str) -> Option<&str> {
+    let t = t.trim().trim_start_matches("/dev/");
+    (!t.is_empty() && !t.starts_with('?')).then_some(t)
+}
+
+/// Walk up from `start` to the agent process: the nearest ancestor whose program name contains
+/// `provider` (`claude`, `codex`), else the nearest one that is not a shell or this relay.
+pub fn find_agent(
+    start: u32,
+    provider: &str,
+    lookup: impl Fn(u32) -> Option<ProcInfo>,
+) -> Option<AgentProc> {
+    let prog = |c: &str| {
+        let argv0 = c.split_whitespace().next().unwrap_or("");
+        argv0
+            .rsplit('/')
+            .next()
+            .unwrap_or(argv0)
+            .trim_start_matches('-')
+            .to_string()
+    };
+    let wrapper = |p: &str| {
+        matches!(
+            p,
+            "sh" | "bash" | "zsh" | "dash" | "fish" | "env" | "timeout"
+        ) || p.starts_with("iterm-orchestrator")
+    };
+    let mut pid = start;
+    let mut fallback: Option<AgentProc> = None;
+    for _ in 0..10 {
+        if pid <= 1 {
+            break;
+        }
+        let Some(info) = lookup(pid) else { break };
+        let found = AgentProc {
+            pid,
+            tty: bare_tty(&info.tty).map(String::from),
+            foreground: info.stat.contains('+'),
+        };
+        let p = prog(&info.command);
+        if !provider.is_empty() && p.contains(provider) {
+            return Some(found);
+        }
+        if fallback.is_none() && !wrapper(&p) {
+            fallback = Some(found);
+        }
+        pid = info.ppid;
+    }
+    fallback
+}
+
+/// `ps` for one process.
+pub fn ps_lookup(pid: u32) -> Option<ProcInfo> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=,tty=,stat=,command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let ppid = parts.next()?.parse().ok()?;
+    let tty = parts.next()?.to_string();
+    let stat = parts.next()?.to_string();
+    let command = parts.collect::<Vec<_>>().join(" ");
+    Some(ProcInfo {
+        ppid,
+        tty,
+        stat,
+        command,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +133,8 @@ pub struct AgentEvent {
     /// Synthesized by the daemon (Codex rollout tailing), not delivered by a hook.
     #[serde(default)]
     pub synthetic: bool,
+    #[serde(default)]
+    pub agent: Option<AgentProc>,
 }
 
 pub fn normalize_pane_id(raw: &str) -> String {
@@ -64,7 +167,19 @@ impl AgentEvent {
             prompt: s("prompt").or_else(|| s("user_prompt")),
             message: s("message").or_else(|| s("last_assistant_message")),
             synthetic: false,
+            agent: env.agent.clone(),
         }
+    }
+
+    /// Whether the agent that fired this hook is the session running in a pane whose terminal is
+    /// `pane_tty`: it has a terminal, runs in the foreground of it, and it is the pane's.
+    /// `None` when the relay did not say (older relays): the pane id is all there is.
+    pub fn runs_in(&self, pane_tty: &str) -> Option<bool> {
+        let a = self.agent.as_ref()?;
+        let Some(tty) = a.tty.as_deref().and_then(bare_tty) else {
+            return Some(false);
+        };
+        Some(a.foreground && bare_tty(pane_tty).map(|p| p == tty).unwrap_or(true))
     }
 
     pub fn is_user_prompt(&self) -> bool {
@@ -245,12 +360,134 @@ mod tests {
                 "transcript_path": "/tmp/t.jsonl",
                 "cwd": "/repo"
             }),
+            agent: None,
         };
         let ev = AgentEvent::from_envelope(&env, Utc::now());
         assert!(ev.is_stop());
         assert_eq!(ev.pane_id, "X");
         assert_eq!(ev.cwd.as_deref(), Some("/repo"));
         assert_eq!(ev.provider, Provider::Claude);
+    }
+
+    fn procs<'a>(
+        table: &'a [(u32, u32, &'a str, &'a str, &'a str)],
+    ) -> impl Fn(u32) -> Option<ProcInfo> + 'a {
+        move |pid| {
+            table.iter().find(|r| r.0 == pid).map(|r| ProcInfo {
+                ppid: r.1,
+                tty: r.2.into(),
+                stat: r.3.into(),
+                command: r.4.into(),
+            })
+        }
+    }
+
+    #[test]
+    fn finds_the_agent_behind_a_hook() {
+        // The tab's own claude: hook relay <- sh <- claude (foreground on ttys005) <- -zsh
+        let tab = [
+            (
+                40,
+                30,
+                "??",
+                "S",
+                "/Users/x/.skill-manager/bin/cli/iterm-orchestrator hook claude",
+            ),
+            (
+                30,
+                20,
+                "??",
+                "S",
+                "/bin/sh -c hooks/iterm-orchestrator-hook.sh claude",
+            ),
+            (20, 10, "ttys005", "S+", "claude"),
+            (10, 1, "ttys005", "Ss", "-zsh"),
+        ];
+        let a = find_agent(40, "claude", procs(&tab)).unwrap();
+        assert_eq!(
+            (a.pid, a.tty.as_deref(), a.foreground),
+            (20, Some("ttys005"), true)
+        );
+        // A `claude -p` run from the parent's Bash tool: no terminal (the tool shell is setsid).
+        let child = [
+            (41, 31, "??", "S", "iterm-orchestrator hook claude"),
+            (31, 21, "??", "S", "claude -p --permission-mode plan hi"),
+            (21, 20, "??", "Ss", "/bin/zsh -c claude -p hi"),
+            (20, 10, "ttys005", "S+", "claude"),
+        ];
+        let a = find_agent(41, "claude", procs(&child)).unwrap();
+        assert_eq!((a.pid, a.tty.clone()), (31, None));
+        // An npm install shows up as node: the nearest non-wrapper still counts.
+        let node = [
+            (42, 32, "??", "S", "iterm-orchestrator hook claude"),
+            (32, 10, "ttys002", "S+", "node /opt/cli.js"),
+        ];
+        assert_eq!(find_agent(42, "codex", procs(&node)).unwrap().pid, 32);
+        assert!(find_agent(1, "claude", procs(&tab)).is_none());
+    }
+
+    #[test]
+    fn ps_lookup_reads_a_real_process() {
+        let me = ps_lookup(std::process::id()).unwrap();
+        assert_eq!(me.ppid, std::os::unix::process::parent_id());
+        assert!(!me.stat.is_empty() && !me.command.is_empty());
+    }
+
+    #[test]
+    fn a_hook_runs_in_a_pane_only_from_its_foreground_agent() {
+        let ev = |agent: Option<AgentProc>| {
+            let mut e = AgentEvent::from_envelope(
+                &HookEnvelope {
+                    provider: "claude".into(),
+                    pane: "w0t1p0:X".into(),
+                    payload: serde_json::json!({"hook_event_name": "PostToolUse", "session_id": "s"}),
+                    agent: None,
+                },
+                Utc::now(),
+            );
+            e.agent = agent;
+            e
+        };
+        let proc_ = |tty: Option<&str>, fg: bool| {
+            Some(AgentProc {
+                pid: 2,
+                tty: tty.map(String::from),
+                foreground: fg,
+            })
+        };
+        assert_eq!(
+            ev(None).runs_in("/dev/ttys005"),
+            None,
+            "older relay: trust the pane"
+        );
+        assert_eq!(
+            ev(proc_(Some("ttys005"), true)).runs_in("/dev/ttys005"),
+            Some(true)
+        );
+        assert_eq!(
+            ev(proc_(None, false)).runs_in("/dev/ttys005"),
+            Some(false),
+            "no terminal: a child"
+        );
+        assert_eq!(
+            ev(proc_(Some("??"), false)).runs_in("/dev/ttys005"),
+            Some(false)
+        );
+        assert_eq!(
+            ev(proc_(Some("ttys009"), true)).runs_in("/dev/ttys005"),
+            Some(false),
+            "another terminal"
+        );
+        assert_eq!(
+            ev(proc_(Some("ttys005"), false)).runs_in("/dev/ttys005"),
+            Some(false),
+            "background job"
+        );
+        assert_eq!(
+            ev(proc_(Some("ttys005"), true)).runs_in(""),
+            Some(true),
+            "pane tty unknown"
+        );
     }
 
     #[test]
@@ -279,6 +516,7 @@ mod tests {
             provider: "claude".into(),
             pane: "X".into(),
             payload: serde_json::json!({"hook_event_name": "Stop", "transcript_path": s}),
+            agent: None,
         };
         assert_eq!(
             AgentEvent::from_envelope(&env, Utc::now()).provider,

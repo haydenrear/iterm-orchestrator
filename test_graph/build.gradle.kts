@@ -46,6 +46,7 @@ validationGraph {
         node("sources/iterm_orchestrator_session_closure.py")
         node("sources/iterm_orchestrator_agents_spawned.py")
         node("sources/iterm_orchestrator_codex_tracked.py")
+        node("sources/iterm_orchestrator_sessions_stay_bound.py")
         node("sources/iterm_orchestrator_schedule_runs.py")
         node("sources/iterm_orchestrator_reopen_after_restart.py")
         node("sources/iterm_orchestrator_evidence.py")

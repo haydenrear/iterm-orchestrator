@@ -296,7 +296,10 @@ async fn hook_relay(provider: &str) -> Result<()> {
         return Ok(());
     };
     let pane = std::env::var("ITERM_SESSION_ID").unwrap_or_default();
-    let body = serde_json::json!({ "provider": provider, "pane": pane, "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::String(payload)) });
+    // Which agent fired this, and is it the tab's own (its terminal's foreground job)? A child
+    // `claude -p` inherits ITERM_SESSION_ID but not the terminal.
+    let agent = hooks::find_agent(std::process::id(), provider, hooks::ps_lookup);
+    let body = serde_json::json!({ "provider": provider, "pane": pane, "agent": agent, "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::String(payload)) });
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(1500))
         .build()?;

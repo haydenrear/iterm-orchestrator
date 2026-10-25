@@ -81,16 +81,27 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     cwd_cache: CwdCache,
     swept: Arc<std::sync::atomic::AtomicBool>,
     pub codex: Arc<std::sync::Mutex<crate::codex::Tracker>>,
-    /// Sessions a tab left for another Codex thread, deactivated after the poll.
+    /// Sessions a tab left for another Codex thread (a new Codex process, or `/resume`),
+    /// deactivated after the poll.
     superseded: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
     pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Result<Self> {
-        let (tx, _) = broadcast::channel(256);
         let sessions = Sessions::load(&Config::sessions_dir())?;
         let projects = Projects::load(&Config::projects_dir())?;
-        Ok(Self {
+        Ok(Self::with_books(cfg, iterm, store, sessions, projects))
+    }
+
+    fn with_books(
+        cfg: Arc<Config>,
+        iterm: I,
+        store: Store,
+        sessions: Sessions,
+        projects: Projects,
+    ) -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
             classifier: Arc::new(Classifier::new(&cfg.watcher)),
             cfg,
             iterm,
@@ -103,7 +114,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
             superseded: Arc::new(std::sync::Mutex::new(Vec::new())),
-        })
+        }
     }
 
     /// Link a session to the project its cwd belongs to. Git (and `gh`, once per new repository)
@@ -462,6 +473,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             prompt,
             message,
             synthetic: true,
+            agent: None,
         };
         match events {
             None => {
@@ -484,7 +496,34 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
     }
 
     /// Fold a hook event into the pane it belongs to, and into its session record.
-    pub async fn ingest(&self, ev: AgentEvent) {
+    pub async fn ingest(&self, mut ev: AgentEvent) {
+        if ev.provider == crate::snapshot::Provider::Codex && !ev.synthetic {
+            // Codex hooks run in its shared app-server: their ITERM_SESSION_ID is the tab that
+            // started it. Route by thread to the tab showing it; turns come from the rollout.
+            let routed = ev
+                .session_id
+                .as_deref()
+                .and_then(|sid| self.codex.lock().ok().and_then(|c| c.pane_of(sid)));
+            let activity = matches!(
+                ev.event.as_str(),
+                "PostToolUse" | "PreToolUse" | "Notification"
+            );
+            match routed {
+                Some(pane) if activity => ev.pane_id = pane,
+                _ => {
+                    let _ = self.store.event(
+                        "hook_unrouted",
+                        Some(&ev.pane_id),
+                        &format!(
+                            "codex {} {}",
+                            ev.event,
+                            ev.session_id.as_deref().unwrap_or("")
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
         let mut reg = self.registry.write().await;
         let Some(p) = reg.get_mut(&ev.pane_id) else {
             tracing::debug!(pane = %ev.pane_id, event = %ev.event, "hook for unknown pane");
@@ -493,6 +532,23 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 .event("hook_orphan", Some(&ev.pane_id), &ev.event);
             return;
         };
+        if ev.provider != crate::snapshot::Provider::Codex && ev.runs_in(&p.tty) == Some(false) {
+            // A `claude -p` run or a fork started from inside the tab's session (or by the
+            // daemon) inherited the tab id. It is not the tab's session: never bind it there.
+            let a = ev.agent.as_ref();
+            let _ = self.store.event(
+                "hook_child",
+                Some(&ev.pane_id),
+                &format!(
+                    "{} {} pid {} tty {}",
+                    ev.event,
+                    ev.session_id.as_deref().unwrap_or(""),
+                    a.map(|a| a.pid).unwrap_or(0),
+                    a.and_then(|a| a.tty.as_deref()).unwrap_or("none"),
+                ),
+            );
+            return;
+        }
         p.last_hook_event = Some(ev.event.clone());
         p.last_hook_at = Some(ev.at);
         if ev.provider.is_agent() {
@@ -506,19 +562,6 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         }
         if let Some(t) = &ev.transcript_path {
             p.transcript_path = Some(t.clone());
-        }
-        if ev.provider == crate::snapshot::Provider::Codex && !ev.synthetic {
-            if let (Some(sid), Some(t)) = (&ev.session_id, &ev.transcript_path) {
-                let cwd = ev.cwd.clone().or(p.cwd.clone()).unwrap_or_default();
-                let left = self
-                    .codex
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| c.adopt(&ev.pane_id, sid, t, &cwd));
-                if let (Some(old), Ok(mut q)) = (left, self.superseded.lock()) {
-                    q.push(old);
-                }
-            }
         }
         let _ = self.store.event(
             &format!("hook:{}", ev.event),
@@ -555,6 +598,15 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         let is_stop = ev.is_stop() && !is_end;
         let event_name = ev.event.clone();
         self.with_session(&snapshot, |r, now| {
+            // The session is running in this tab again (resumed after it went inactive or was
+            // closed): the same record comes back; the closure clears unless it was `keep`.
+            if !is_end && !r.state.is_live() {
+                r.transition(
+                    SessionState::Active,
+                    &format!("activity in its tab ({event_name})"),
+                    now,
+                );
+            }
             if is_prompt {
                 r.note_prompt(now);
             } else if is_stop {
@@ -593,12 +645,15 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             });
         }
         if is_end {
-            let sid = self
-                .sessions
-                .read()
-                .await
-                .by_pane(&ev.pane_id)
-                .map(|r| r.id.clone());
+            let sid = match &ev.session_id {
+                Some(id) => Some(id.clone()),
+                None => self
+                    .sessions
+                    .read()
+                    .await
+                    .by_pane(&ev.pane_id)
+                    .map(|r| r.id.clone()),
+            };
             if let Some(sid) = sid {
                 self.deactivate(&sid, "agent session ended").await;
             }
@@ -673,6 +728,321 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::AgentProc;
+    use crate::iterm::FakeIterm;
+    use crate::session::Decision;
+    use crate::snapshot::Provider;
+
+    struct Rig {
+        w: Watcher<FakeIterm>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A watcher over temp books with panes `(id, tty)` in its registry.
+    fn rig(panes: &[(&str, &str)]) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Watcher::with_books(
+            Arc::new(Config::default()),
+            FakeIterm {
+                dir: dir.path().join("fake"),
+            },
+            Store::open_in_memory().unwrap(),
+            Sessions::load(&dir.path().join("sessions")).unwrap(),
+            Projects::load(&dir.path().join("projects")).unwrap(),
+        );
+        {
+            let mut reg = w.registry.try_write().unwrap();
+            for (i, (id, tty)) in panes.iter().enumerate() {
+                let s = crate::iterm::Session {
+                    id: id.to_string(),
+                    window: 1,
+                    tab: i as i64 + 1,
+                    name: format!("tab {id}"),
+                    tty: tty.to_string(),
+                    processing: false,
+                    at_prompt: true,
+                };
+                reg.insert(id.to_string(), PaneHistory::new(&s, Utc::now()));
+            }
+        }
+        Rig { w, _dir: dir }
+    }
+
+    fn hook(
+        provider: Provider,
+        pane: &str,
+        event: &str,
+        sid: &str,
+        agent: Option<AgentProc>,
+    ) -> AgentEvent {
+        AgentEvent {
+            at: Utc::now(),
+            provider,
+            pane_id: pane.into(),
+            event: event.into(),
+            session_id: Some(sid.into()),
+            transcript_path: None,
+            cwd: None,
+            tool_name: None,
+            prompt: None,
+            message: None,
+            synthetic: false,
+            agent,
+        }
+    }
+
+    fn tab_agent(tty: &str) -> Option<AgentProc> {
+        Some(AgentProc {
+            pid: 100,
+            tty: Some(tty.into()),
+            foreground: true,
+        })
+    }
+
+    fn child_agent() -> Option<AgentProc> {
+        Some(AgentProc {
+            pid: 200,
+            tty: None,
+            foreground: false,
+        })
+    }
+
+    async fn rec(w: &Watcher<FakeIterm>, id: &str) -> Option<crate::session::SessionRecord> {
+        w.sessions.read().await.map.get(id).cloned()
+    }
+
+    fn bind_codex(w: &Watcher<FakeIterm>, pane: &str, thread: &str) {
+        let now = Utc::now();
+        w.codex.lock().unwrap().bindings.insert(
+            pane.into(),
+            crate::codex::Binding {
+                thread: crate::codex::CodexThread {
+                    id: thread.into(),
+                    rollout_path: format!("/nonexistent/{thread}.jsonl"),
+                    cwd: "/w".into(),
+                    title: String::new(),
+                    first_user_message: String::new(),
+                    git_branch: None,
+                    source: "cli".into(),
+                    created: now,
+                    updated: now,
+                },
+                how: "started",
+                offset: 0,
+                proc_started: None,
+                in_turn: false,
+            },
+        );
+    }
+
+    fn synthetic(pane: &str, event: &str, thread: &str) -> AgentEvent {
+        AgentEvent {
+            synthetic: true,
+            ..hook(Provider::Codex, pane, event, thread, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_claude_never_binds_to_the_parents_tab() {
+        let r = rig(&[("E1B1688D", "/dev/ttys005")]);
+        let w = &r.w;
+        for ev in ["SessionStart", "UserPromptSubmit"] {
+            w.ingest(hook(
+                Provider::Claude,
+                "E1B1688D",
+                ev,
+                "parent",
+                tab_agent("ttys005"),
+            ))
+            .await;
+        }
+        // `claude -p` runs and a harvest fork started from the parent's Bash tool, same tab id.
+        for child in ["probe", "fork"] {
+            for ev in [
+                "SessionStart",
+                "UserPromptSubmit",
+                "PostToolUse",
+                "Stop",
+                "SessionEnd",
+            ] {
+                w.ingest(hook(Provider::Claude, "E1B1688D", ev, child, child_agent()))
+                    .await;
+            }
+        }
+        // A claude on another terminal (the daemon's own pty run) carrying the tab id.
+        w.ingest(hook(
+            Provider::Claude,
+            "E1B1688D",
+            "SessionStart",
+            "elsewhere",
+            tab_agent("ttys011"),
+        ))
+        .await;
+        let p = rec(w, "parent").await.unwrap();
+        assert_eq!(p.state, SessionState::Active);
+        assert_eq!(p.pane_id.as_deref(), Some("E1B1688D"));
+        for other in ["probe", "fork", "elsewhere", "pane:E1B1688D"] {
+            assert!(
+                rec(w, other).await.is_none(),
+                "{other} must not have a record"
+            );
+        }
+        assert_eq!(
+            w.registry.read().await["E1B1688D"]
+                .agent_session_id
+                .as_deref(),
+            Some("parent")
+        );
+        // An older relay that does not report the agent still binds by pane id.
+        w.ingest(hook(
+            Provider::Claude,
+            "E1B1688D",
+            "UserPromptSubmit",
+            "parent",
+            None,
+        ))
+        .await;
+        assert_eq!(rec(w, "parent").await.unwrap().user_prompts, 2);
+    }
+
+    #[tokio::test]
+    async fn codex_hooks_route_by_thread_not_by_the_app_servers_tab() {
+        // 03B2D437 started Codex's app-server, so every Codex hook carries its tab id.
+        let r = rig(&[("03B2D437", "/dev/ttys001"), ("CDD71CE8", "/dev/ttys002")]);
+        let w = &r.w;
+        bind_codex(w, "03B2D437", "t-effectful");
+        bind_codex(w, "CDD71CE8", "t-court");
+        w.ingest(synthetic("03B2D437", "SessionStart", "t-effectful"))
+            .await;
+        w.ingest(synthetic("CDD71CE8", "SessionStart", "t-court"))
+            .await;
+        for _ in 0..3 {
+            for t in ["t-court", "t-effectful"] {
+                w.ingest(hook(
+                    Provider::Codex,
+                    "03B2D437",
+                    "PostToolUse",
+                    t,
+                    child_agent(),
+                ))
+                .await;
+            }
+        }
+        // Turns come from the rollout, never twice from the hook; unbound threads go nowhere.
+        w.ingest(hook(Provider::Codex, "03B2D437", "Stop", "t-court", None))
+            .await;
+        w.ingest(hook(
+            Provider::Codex,
+            "03B2D437",
+            "PostToolUse",
+            "t-desktop",
+            None,
+        ))
+        .await;
+        let (e, c) = (
+            rec(w, "t-effectful").await.unwrap(),
+            rec(w, "t-court").await.unwrap(),
+        );
+        assert_eq!(
+            (e.state, e.pane_id.as_deref()),
+            (SessionState::Active, Some("03B2D437"))
+        );
+        assert_eq!(
+            (c.state, c.pane_id.as_deref()),
+            (SessionState::Active, Some("CDD71CE8"))
+        );
+        assert!(c.stops.is_empty());
+        assert!(e
+            .history
+            .iter()
+            .chain(&c.history)
+            .all(|t| t.to != SessionState::Inactive));
+        assert!(rec(w, "t-desktop").await.is_none());
+        let tr = w.codex.lock().unwrap();
+        assert_eq!(tr.pane_of("t-effectful").as_deref(), Some("03B2D437"));
+        assert_eq!(tr.pane_of("t-court").as_deref(), Some("CDD71CE8"));
+        drop(tr);
+        assert!(w.superseded.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_activity_brings_the_same_record_back() {
+        let r = rig(&[("P1", "/dev/ttys001"), ("P2", "/dev/ttys002")]);
+        let w = &r.w;
+        // Claude: closed with a harvest request, then the user resumes it and types.
+        w.ingest(hook(
+            Provider::Claude,
+            "P1",
+            "UserPromptSubmit",
+            "claude-s",
+            tab_agent("ttys001"),
+        ))
+        .await;
+        w.deactivate("claude-s", "pane closed").await;
+        w.sessions
+            .write()
+            .await
+            .map
+            .get_mut("claude-s")
+            .unwrap()
+            .decide(Decision::CloseRequest, "", Utc::now());
+        w.ingest(hook(
+            Provider::Claude,
+            "P1",
+            "UserPromptSubmit",
+            "claude-s",
+            tab_agent("ttys001"),
+        ))
+        .await;
+        let c = rec(w, "claude-s").await.unwrap();
+        assert_eq!(c.state, SessionState::Active);
+        assert!(c.closure.is_none() && c.inactive_reason.is_none() && c.closed_at.is_none());
+        assert_eq!(c.user_prompts, 2);
+        // A Stop is activity too: an inactive session that finishes a turn is stopped, not inactive.
+        w.deactivate("claude-s", "agent session ended").await;
+        w.ingest(hook(
+            Provider::Claude,
+            "P1",
+            "Stop",
+            "claude-s",
+            tab_agent("ttys001"),
+        ))
+        .await;
+        assert_eq!(
+            rec(w, "claude-s").await.unwrap().state,
+            SessionState::Stopped
+        );
+
+        // Codex: a resumed thread whose rollout moves again; `keep` survives.
+        bind_codex(w, "P2", "codex-t");
+        w.ingest(synthetic("P2", "SessionStart", "codex-t")).await;
+        w.deactivate("codex-t", "its tab switched to another Codex thread")
+            .await;
+        w.sessions
+            .write()
+            .await
+            .map
+            .get_mut("codex-t")
+            .unwrap()
+            .decide(Decision::Keep, "", Utc::now());
+        w.ingest(synthetic("P2", "UserPromptSubmit", "codex-t"))
+            .await;
+        let k = rec(w, "codex-t").await.unwrap();
+        assert_eq!(k.state, SessionState::Active);
+        assert_eq!(k.closure.map(|c| c.decision), Some(Decision::Keep));
+        w.sessions
+            .write()
+            .await
+            .map
+            .get_mut("codex-t")
+            .unwrap()
+            .decide(Decision::CloseSkip, "", Utc::now());
+        w.ingest(synthetic("P2", "Stop", "codex-t")).await;
+        let k = rec(w, "codex-t").await.unwrap();
+        assert_eq!(k.state, SessionState::Stopped);
+        assert!(k.closure.is_none());
+        assert_eq!(w.sessions.read().await.map.len(), 2, "no new records");
+    }
 
     #[test]
     fn new_panes_announce_only_attention_states() {

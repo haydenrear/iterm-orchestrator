@@ -86,6 +86,7 @@ types:
 # Action -> code map. Bug attribution names these as Internal.<Action>.
 actions:
   UserPrompt:    "src/watcher.rs Watcher::ingest (UserPromptSubmit; Claude hook, or a Codex rollout task_started via Watcher::codex_sync) -> SessionRecord::note_prompt"
+  AgentActivity: "src/watcher.rs Watcher::ingest (PostToolUse / PreToolUse / Notification / SessionStart from the tab's foreground agent per AgentEvent::runs_in; Codex: synthetic rollout events, or hooks routed by Tracker::pane_of) -> revive a non-live record -> SessionState::Active"
   QuietPeriod:   "policy.user_quiet_secs elapsing (PaneHistory::user_recently_active)"
   AgentAsks:     "agent puts a permission prompt on screen (environment) [Attention]"
   AgentCloseOut: "agent writes the action's marker to its transcript (environment)"
