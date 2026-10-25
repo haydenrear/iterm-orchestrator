@@ -121,5 +121,5 @@ rundown_component:
     Check: src/agent.rs start_remote_tab
     Daily: src/schedule.rs due + run_schedule
     Close: iTerm tab closure
-  invariants: [OneOwnedTab, NightlyOnly]
+  invariants: [OneOwnedTab, UserPanePreserved, NightlyOnly]
   evidence: cargo test agent::tests::remote_tab_lifecycle; cargo test schedule::tests

@@ -36,6 +36,10 @@ validationGraph {
     // subsumed), actions queued for the agent, user precedence, attention, MCP, closure and
     // harvest, spawned agents, the hourly/daily schedule and recovery after a restart out.
     // Never touches the host's iTerm2. Testbeds and fixtures are pulled transitively.
+    testGraph("itermOrchestratorRemote") {
+        node("sources/iterm_orchestrator_remote_lifecycle.py")
+    }
+
     testGraph("itermOrchestratorContainer") {
         node("sources/iterm_orchestrator_session_state_machine.py")
         node("sources/iterm_orchestrator_actions_on_completion.py")
@@ -48,6 +52,7 @@ validationGraph {
         node("sources/iterm_orchestrator_codex_tracked.py")
         node("sources/iterm_orchestrator_sessions_stay_bound.py")
         node("sources/iterm_orchestrator_schedule_runs.py")
+        node("sources/iterm_orchestrator_remote_lifecycle.py")
         node("sources/iterm_orchestrator_reopen_after_restart.py")
         node("sources/iterm_orchestrator_evidence.py")
     }

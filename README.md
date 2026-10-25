@@ -251,7 +251,8 @@ src/snapshot.rs src/hooks.rs src/reminders.rs src/brain.rs src/contact.rs src/re
   turns them into recommendations.
 
 Scheduled Remote Control runs open a visible iTerm tab. Each new run replaces previous
-`iterm-orchestrator` tabs; `attach` selects the open tab. The daemon restores a missing
+owned tabs by their saved pane IDs, preserving unrelated tabs with similar titles;
+`attach` selects the owned tab even after it is renamed. Restoration resumes the saved conversation. The daemon restores a missing
 tab at startup and checks again every minute. Daily rundowns run at 21:00 local time;
 a missed night is skipped rather than sent the next morning.
 

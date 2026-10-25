@@ -1,0 +1,40 @@
+{
+  "nodeId": "iterm-orchestrator.remote.lifecycle",
+  "status": "failed",
+  "startedAt": "2026-10-25T15:03:10.648726Z",
+  "endedAt": "2026-10-25T15:03:11.772836Z",
+  "assertions": [
+    {
+      "name": "startup_restores_one_tab",
+      "status": "passed"
+    },
+    {
+      "name": "command_enables_remote_control",
+      "status": "passed"
+    },
+    {
+      "name": "attach_uses_owned_id_after_rename",
+      "status": "failed"
+    },
+    {
+      "name": "renamed_previous_tab_closed",
+      "status": "failed"
+    },
+    {
+      "name": "similar_title_user_tab_preserved",
+      "status": "failed"
+    },
+    {
+      "name": "closed_tab_is_not_live",
+      "status": "failed"
+    }
+  ],
+  "artifacts": [],
+  "processes": [],
+  "metrics": {
+    "durationMs": 1124
+  },
+  "logs": [],
+  "published": {},
+  "failureMessage": "failed: attach_uses_owned_id_after_rename, renamed_previous_tab_closed, similar_title_user_tab_preserved, closed_tab_is_not_live"
+,"envelopeVersion":1,"executorStartedAt":"2026-10-25T15:03:10.010258Z","executorEndedAt":"2026-10-25T15:03:11.789736Z","spawnExitCode":0,"capturedStdoutLog":"node-logs/iterm-orchestrator.remote.lifecycle.stdout.log","inputContextFile":"context/iterm-orchestrator.remote.lifecycle.input.json","traceId":"25a8d0bdad6a97746dd0700ecd8aea5e","rerunGuidance":{"resumeGraphCommand":"./gradlew 'itermOrchestratorContainer' --resume-from-build '/Users/hayde/IdeaProjects/iterm-orchestrator-3-review/test_graph/build/validation-reports/20261025-150231' --resume-from-node 'iterm-orchestrator.remote.lifecycle'","runOnlyCommand":"./gradlew 'itermOrchestratorContainer' --resume-from-build '/Users/hayde/IdeaProjects/iterm-orchestrator-3-review/test_graph/build/validation-reports/20261025-150231' --run-only-node 'iterm-orchestrator.remote.lifecycle'","inputContextFile":"context/iterm-orchestrator.remote.lifecycle.input.json"}}

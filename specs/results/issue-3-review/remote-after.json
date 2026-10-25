@@ -1,0 +1,51 @@
+{
+  "nodeId": "iterm-orchestrator.remote.lifecycle",
+  "status": "passed",
+  "startedAt": "2026-10-25T15:11:18.718110Z",
+  "endedAt": "2026-10-25T15:11:20.119081Z",
+  "assertions": [
+    {
+      "name": "startup_restores_one_tab",
+      "status": "passed"
+    },
+    {
+      "name": "command_enables_remote_control",
+      "status": "passed"
+    },
+    {
+      "name": "attach_uses_owned_id_after_rename",
+      "status": "passed"
+    },
+    {
+      "name": "renamed_previous_tab_closed",
+      "status": "passed"
+    },
+    {
+      "name": "similar_title_user_tab_preserved",
+      "status": "passed"
+    },
+    {
+      "name": "closed_tab_is_not_live",
+      "status": "passed"
+    },
+    {
+      "name": "concurrent_attach_creates_one_tab",
+      "status": "passed"
+    },
+    {
+      "name": "restoration_resumes_conversation",
+      "status": "passed"
+    },
+    {
+      "name": "missing_transcript_starts_fresh",
+      "status": "passed"
+    }
+  ],
+  "artifacts": [],
+  "processes": [],
+  "metrics": {
+    "durationMs": 1400
+  },
+  "logs": [],
+  "published": {}
+,"envelopeVersion":1,"executorStartedAt":"2026-10-25T15:11:18.502157Z","executorEndedAt":"2026-10-25T15:11:20.137094Z","spawnExitCode":0,"capturedStdoutLog":"node-logs/iterm-orchestrator.remote.lifecycle.stdout.log","inputContextFile":"context/iterm-orchestrator.remote.lifecycle.input.json","traceId":"18c7a15602079f50adfcf2565bdb12b1"}

@@ -305,7 +305,31 @@ catch:
     pinned_by: schedule::tests::daily_waits_for_tonight_and_never_catches_up_in_the_morning
     skill_change: none
 
+  - id: ITO-REVIEW-3-OWNERSHIP
+    summary: "Title-prefix cleanup closed a similarly named user tab and leaked a renamed owned rundown; attach also selected the user tab."
+    anchor: UNMODELED/remote-tab-ownership
+    channel: test-graph
+    fixed_by: saved pane ID ownership and serialized remote-tab operations
+    pinned_by: iterm-orchestrator.remote.lifecycle
+    skill_change: none
+
+  - id: ITO-REVIEW-3-LIVENESS
+    summary: "agent/live reported a remote session live after its pane closed"
+    anchor: UNMODELED/remote-tab-liveness
+    channel: test-graph
+    fixed_by: verify saved pane ID against iTerm before reporting it live
+    pinned_by: iterm-orchestrator.remote.lifecycle closed_tab_is_not_live
+    skill_change: none
+
 reach:
+  - invariant: Rundown.UserPanePreserved
+    enforced_on:
+      - persisted pane ownership in start_remote_tab_inner and attach_remote_tab
+      - iterm-orchestrator.remote.lifecycle similar_title_user_tab_preserved
+    unenforced_on:
+      - real iTerm UI and Claude authentication are outside the fake backend
+    enumerated_by: issue 3 follow-up review
+
   - invariant: "Internal.ClosedOnlyByDecision: only the user's closing decision closes a session"
     enforced_on:
       - "Watcher::deactivate (pane closed, SessionEnd, missing after restart, compaction) never transitions to Closed"

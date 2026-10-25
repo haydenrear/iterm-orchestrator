@@ -18,6 +18,8 @@ use crate::session::SessionRecord;
 
 /// One headless agent run at a time, across schedules and actions.
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Tab mutations are short; attaching must not wait for a scheduled turn to finish.
+static REMOTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What a headless run gets beyond the task.
 #[derive(Debug, Clone, Default)]
@@ -389,9 +391,20 @@ fn live_path() -> PathBuf {
     Config::agent_dir().join("live.json")
 }
 
-pub fn live_session() -> Option<LiveSession> {
-    let s: LiveSession = serde_json::from_str(&std::fs::read_to_string(live_path()).ok()?).ok()?;
-    (s.pane.is_some() || process_alive(s.pid)).then_some(s)
+fn saved_session() -> Option<LiveSession> {
+    serde_json::from_str(&std::fs::read_to_string(live_path()).ok()?).ok()
+}
+
+/// A saved pane id is ownership metadata, not evidence that the tab is still open.
+pub async fn live_session<I: Iterm>(iterm: &I) -> Result<Option<LiveSession>> {
+    let Some(s) = saved_session() else {
+        return Ok(None);
+    };
+    let alive = match &s.pane {
+        Some(pane) => iterm.list_sessions().await?.iter().any(|p| &p.id == pane),
+        None => s.pid > 0 && process_alive(s.pid),
+    };
+    Ok(alive.then_some(s))
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -403,31 +416,6 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Stop the live session (its whole process group). Returns the session it stopped.
-pub async fn stop_live() -> Option<LiveSession> {
-    let s = live_session()?;
-    if let Some(pane) = &s.pane {
-        if let Err(e) = crate::iterm::Backend::from_env().close_session(pane).await {
-            tracing::warn!("close orchestrator tab {pane}: {e:#}");
-        }
-        let _ = std::fs::remove_file(live_path());
-        return Some(s);
-    }
-    let group = format!("-{}", s.pid);
-    let _ = Command::new("kill").args(["-TERM", &group]).status().await;
-    for _ in 0..10 {
-        if !process_alive(s.pid) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    }
-    if process_alive(s.pid) {
-        let _ = Command::new("kill").args(["-KILL", &group]).status().await;
-    }
-    let _ = std::fs::remove_file(live_path());
-    Some(s)
-}
-
 /// Open one visible Remote Control tab, then retire the preceding orchestrator tabs.
 /// Opening first preserves a usable session if iTerm cannot create the replacement.
 async fn start_remote_tab<I: Iterm>(
@@ -436,13 +424,43 @@ async fn start_remote_tab<I: Iterm>(
     task: &str,
     opts: &RunOpts,
 ) -> Result<LiveSession> {
-    let previous = iterm.list_sessions().await?;
+    start_remote_tab_inner(cfg, iterm, task, opts, false).await
+}
+
+async fn start_remote_tab_inner<I: Iterm>(
+    cfg: &Config,
+    iterm: &I,
+    task: &str,
+    opts: &RunOpts,
+    resume: bool,
+) -> Result<LiveSession> {
+    let previous = saved_session();
+    let resume_id = previous
+        .as_ref()
+        .filter(|s| resume && std::path::Path::new(&s.transcript).is_file())
+        .map(|s| s.session_id.clone());
+    // A legacy hidden session must release its transcript before a visible resume.
+    if resume_id.is_some() {
+        if let Some(old) = read_live_legacy() {
+            let group = format!("-{}", old.pid);
+            let _ = Command::new("kill").args(["-TERM", &group]).status().await;
+            for _ in 0..10 {
+                if !process_alive(old.pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            if process_alive(old.pid) {
+                return Err(anyhow!("previous remote session has not stopped"));
+            }
+        }
+    }
     let mcp = write_mcp_config()?;
     let home = home_dir();
     let runs = Config::agent_dir().join("runs");
     std::fs::create_dir_all(&runs)?;
     let stamp = chrono::Local::now();
-    let session_id = uuid_v4();
+    let session_id = resume_id.clone().unwrap_or_else(uuid_v4);
     let task_file = runs.join(format!(
         "{}-{}-{}.md",
         stamp.format("%Y%m%d-%H%M"),
@@ -461,13 +479,14 @@ async fn start_remote_tab<I: Iterm>(
     );
     let mut c = Command::new(claude_bin());
     tracing::info!(binary = %claude_bin().display(), model = ?opts.model.as_ref().or(cfg.agent.model.as_ref()), "launch Remote Control tab");
+    c.args(["--remote-control", &name, "-n", &name]);
     c.args([
-        "--remote-control",
-        &name,
-        "--session-id",
+        if resume_id.is_some() {
+            "--resume"
+        } else {
+            "--session-id"
+        },
         &session_id,
-        "-n",
-        &name,
     ]);
     claude_session_flags(&mut c, cfg, opts, &mcp);
     c.arg("--").arg(&prompt);
@@ -514,20 +533,25 @@ async fn start_remote_tab<I: Iterm>(
         transcript: transcript.to_string_lossy().into_owned(),
     };
     let legacy = read_live_legacy();
-    std::fs::write(live_path(), serde_json::to_string_pretty(&live)?)?;
+    let tmp = live_path().with_extension("json.tmp");
+    let saved = std::fs::write(&tmp, serde_json::to_string_pretty(&live)?)
+        .and_then(|_| std::fs::rename(&tmp, live_path()));
+    if let Err(e) = saved {
+        let _ = iterm.close_session(&pane).await;
+        return Err(e.into());
+    }
 
-    // Only the daemon's named tabs are replaced; unrelated agent sessions stay open.
-    // Legacy hidden sessions are stopped as part of migration too.
+    // Ownership follows the persisted pane id, including when the user renames it.
+    // Never infer permission to close a user's tab from its title.
     if let Some(old) = legacy {
         let group = format!("-{}", old.pid);
         let _ = Command::new("kill").args(["-TERM", &group]).status().await;
     }
-    for old in previous
-        .into_iter()
-        .filter(|s| is_orchestrator_tab(&s.name))
-    {
-        if let Err(e) = iterm.close_session(&old.id).await {
-            tracing::warn!("close previous orchestrator tab {}: {e:#}", old.id);
+    if let Some(old) = previous.and_then(|s| s.pane).filter(|id| id != &pane) {
+        if iterm.list_sessions().await?.iter().any(|s| s.id == old) {
+            if let Err(e) = iterm.close_session(&old).await {
+                tracing::warn!("close previous orchestrator tab {old}: {e:#}");
+            }
         }
     }
     Ok(live)
@@ -538,8 +562,24 @@ fn read_live_legacy() -> Option<LiveSession> {
     (s.pane.is_none() && s.pid > 0 && process_alive(s.pid)).then_some(s)
 }
 
-pub fn is_orchestrator_tab(name: &str) -> bool {
-    name == "iterm-orchestrator" || name.starts_with("iterm-orchestrator ")
+const RESTORE_TASK: &str = "The orchestrator restarted or its tab closed. Read memory.md, then wait for the user. Do not send a rundown or notification; scheduled checks will run separately.";
+
+/// Caller holds REMOTE_LOCK across the existence check and any creation.
+async fn ensure_remote_tab_locked<I: Iterm>(cfg: &Config, iterm: &I) -> Result<LiveSession> {
+    if let Some(live) = live_session(iterm).await?.filter(|s| s.pane.is_some()) {
+        return Ok(live);
+    }
+    start_remote_tab_inner(
+        cfg,
+        iterm,
+        RESTORE_TASK,
+        &RunOpts {
+            label: "agent".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .await
 }
 
 /// On startup / after iTerm restarts, restore the remote entry point without running a rundown.
@@ -547,19 +587,18 @@ pub async fn ensure_remote_tab<I: Iterm>(cfg: &Config, iterm: &I) -> Result<()> 
     if cfg.agent.mode != "remote" || cfg.agent.provider != "claude" {
         return Ok(());
     }
-    let _turn = RUN_LOCK.lock().await;
-    if iterm
-        .list_sessions()
-        .await?
-        .iter()
-        .any(|s| is_orchestrator_tab(&s.name))
-    {
-        return Ok(());
-    }
-    start_remote_tab(cfg, iterm,
-        "The orchestrator restarted or its tab closed. Read memory.md, then wait for the user. Do not send a rundown or notification; scheduled checks will run separately.",
-        &RunOpts { label: "agent".into(), ..Default::default() }).await?;
+    let _tabs = REMOTE_LOCK.lock().await;
+    ensure_remote_tab_locked(cfg, iterm).await?;
     Ok(())
+}
+
+pub async fn attach_remote_tab<I: Iterm>(cfg: &Config, iterm: &I) -> Result<LiveSession> {
+    let _tabs = REMOTE_LOCK.lock().await;
+    let live = ensure_remote_tab_locked(cfg, iterm).await?;
+    iterm
+        .select_session(live.pane.as_deref().expect("visible remote tab"))
+        .await?;
+    Ok(live)
 }
 
 /// The tab stays open after its first turn for continuation from iTerm or the Claude app.
@@ -571,7 +610,10 @@ pub async fn run_remote<I: Iterm>(
     opts: &RunOpts,
 ) -> Result<String> {
     let _turn = RUN_LOCK.lock().await;
-    let live = start_remote_tab(cfg, iterm, task, opts).await?;
+    let live = {
+        let _tabs = REMOTE_LOCK.lock().await;
+        start_remote_tab(cfg, iterm, task, opts).await?
+    };
     let transcript = PathBuf::from(&live.transcript);
     let name = &live.name;
     // Done when the transcript has been quiet for 90 s after an assistant turn.
@@ -610,40 +652,6 @@ pub async fn run_remote<I: Iterm>(
             ));
         }
     }
-}
-
-/// The command that takes the live (or a given) agent session over in a terminal.
-pub fn attach_command(cfg: &Config, session_id: Option<&str>) -> Result<String> {
-    let mcp = write_mcp_config()?;
-    let mut parts = vec![claude_bin().to_string_lossy().into_owned()];
-    match session_id {
-        Some(id) => parts.extend(["--resume".into(), id.into()]),
-        None => {}
-    }
-    parts.extend(["--remote-control".into(), "iterm-orchestrator".into()]);
-    parts.extend([
-        "--mcp-config".into(),
-        mcp.to_string_lossy().into_owned(),
-        "--strict-mcp-config".into(),
-    ]);
-    if !cfg.agent.permission_mode.is_empty() {
-        parts.extend([
-            "--permission-mode".into(),
-            cfg.agent.permission_mode.clone(),
-        ]);
-    }
-    for d in read_dirs() {
-        parts.extend(["--add-dir".into(), d]);
-    }
-    parts.extend(["--allowedTools".into(), claude_allowed_tools(cfg)]);
-    if let Some(m) = &cfg.agent.model {
-        parts.extend(["--model".into(), m.clone()]);
-    }
-    Ok(parts
-        .iter()
-        .map(|p| crate::iterm::shell_quote(p))
-        .collect::<Vec<_>>()
-        .join(" "))
 }
 
 /// `permission_denials` from Claude Code's JSON result: each denied tool call, one line each.
@@ -935,7 +943,7 @@ mod tests {
             let mut headless = cfg.clone();
             headless.agent.mode = "headless".into();
             let current = iterm.list_sessions().await.unwrap();
-            for pane in current.iter().filter(|s| is_orchestrator_tab(&s.name)) {
+            for pane in current.iter().filter(|s| s.id != unrelated) {
                 iterm.close_session(&pane.id).await.unwrap();
             }
             ensure_remote_tab(&headless, &iterm).await.unwrap();
