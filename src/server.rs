@@ -1448,46 +1448,23 @@ async fn disk<I: Iterm + Clone + 'static>(State(app): State<App<I>>) -> Json<ser
 }
 
 async fn agent_live<I: Iterm + Clone + 'static>(
-    State(_app): State<App<I>>,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "live": crate::agent::live_session() }))
+    State(app): State<App<I>>,
+) -> Result<Json<serde_json::Value>, Err> {
+    let live = crate::agent::live_session(&app.watcher.iterm)
+        .await
+        .map_err(internal)?;
+    Ok(Json(serde_json::json!({ "live": live })))
 }
 
-/// Select the live agent tab (migrates a legacy hidden session first), or open a new
-/// interactive one. Remote Control stays on, so the Claude app keeps working too.
+/// Select the owned tab by id; create and register one if it closed.
 async fn agent_attach<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
 ) -> Result<Json<serde_json::Value>, Err> {
-    if let Some(existing) = app
-        .watcher
-        .iterm
-        .list_sessions()
-        .await
-        .map_err(internal)?
-        .into_iter()
-        .find(|s| crate::agent::is_orchestrator_tab(&s.name))
-    {
-        app.watcher
-            .iterm
-            .select_session(&existing.id)
-            .await
-            .map_err(internal)?;
-        return Ok(Json(
-            serde_json::json!({ "pane": existing.id, "selected": true }),
-        ));
-    }
-    let live = crate::agent::stop_live().await;
-    let cmd = crate::agent::attach_command(&app.cfg, live.as_ref().map(|l| l.session_id.as_str()))
-        .map_err(internal)?;
-    let home = crate::config::home_dir().to_string_lossy().into_owned();
-    let pane = app
-        .watcher
-        .iterm
-        .open_tab(&home, &cmd, Some("iterm-orchestrator agent"))
+    let live = crate::agent::attach_remote_tab(&app.cfg, &app.watcher.iterm)
         .await
         .map_err(internal)?;
     Ok(Json(
-        serde_json::json!({ "pane": pane, "resumed": live.map(|l| l.name), "command": cmd }),
+        serde_json::json!({ "pane": live.pane, "session": live.session_id }),
     ))
 }
 

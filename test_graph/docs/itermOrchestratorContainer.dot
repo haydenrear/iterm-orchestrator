@@ -13,7 +13,10 @@ digraph "itermOrchestratorContainer" {
   "iterm-orchestrator.projects.deduped" [label="iterm-orchestrator.projects.deduped\n(assertion, uv)"];
   "iterm-orchestrator.session.closure" [label="iterm-orchestrator.session.closure\n(assertion, uv)"];
   "iterm-orchestrator.agents.spawned" [label="iterm-orchestrator.agents.spawned\n(assertion, uv)"];
+  "iterm-orchestrator.codex.tracked" [label="iterm-orchestrator.codex.tracked\n(assertion, uv)"];
+  "iterm-orchestrator.sessions.stay-bound" [label="iterm-orchestrator.sessions.stay-bound\n(assertion, uv)"];
   "iterm-orchestrator.schedule.runs" [label="iterm-orchestrator.schedule.runs\n(assertion, uv)"];
+  "iterm-orchestrator.remote.lifecycle" [label="iterm-orchestrator.remote.lifecycle\n(assertion, uv)"];
   "iterm-orchestrator.session.reopen-after-restart" [label="iterm-orchestrator.session.reopen-after-restart\n(assertion, uv)"];
   "iterm-orchestrator.evidence" [label="iterm-orchestrator.evidence\n(evidence, uv)"];
   "iterm-orchestrator.image.built" -> "iterm-orchestrator.daemon.running";
@@ -29,10 +32,14 @@ digraph "itermOrchestratorContainer" {
   "iterm-orchestrator.mcp.contract" -> "iterm-orchestrator.session.closure";
   "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.session.closure";
   "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.agents.spawned";
+  "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.codex.tracked";
+  "iterm-orchestrator.codex.tracked" -> "iterm-orchestrator.sessions.stay-bound";
   "iterm-orchestrator.projects.deduped" -> "iterm-orchestrator.schedule.runs";
+  "iterm-orchestrator.image.built" -> "iterm-orchestrator.remote.lifecycle";
   "iterm-orchestrator.session.closure" -> "iterm-orchestrator.session.reopen-after-restart";
   "iterm-orchestrator.schedule.runs" -> "iterm-orchestrator.session.reopen-after-restart";
   "iterm-orchestrator.agents.spawned" -> "iterm-orchestrator.session.reopen-after-restart";
+  "iterm-orchestrator.codex.tracked" -> "iterm-orchestrator.session.reopen-after-restart";
   "iterm-orchestrator.user.precedence" -> "iterm-orchestrator.session.reopen-after-restart";
   "iterm-orchestrator.attention.waiting" -> "iterm-orchestrator.session.reopen-after-restart";
   "iterm-orchestrator.session.reopen-after-restart" -> "iterm-orchestrator.evidence";

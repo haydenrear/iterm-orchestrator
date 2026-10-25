@@ -35,3 +35,6 @@ an invariant or a graph node.
 Claude model compatibility errors after `claude update`: compare `~/.local/bin/claude --version`
 with `/opt/homebrew/bin/claude --version`. launchd previously preferred the older Homebrew
 copy. Agent commands now prefer the native installation explicitly.
+
+Remote tab ownership is the persisted pane ID in agent/live.json. A title prefix is not
+permission to close a tab: users can rename owned tabs and use similar titles elsewhere.

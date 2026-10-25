@@ -1,0 +1,7 @@
+digraph "itermOrchestratorRemote" {
+  rankdir=LR;
+  node [shape=box,fontname="Courier"];
+  "iterm-orchestrator.image.built" [label="iterm-orchestrator.image.built\n(testbed, uv)"];
+  "iterm-orchestrator.remote.lifecycle" [label="iterm-orchestrator.remote.lifecycle\n(assertion, uv)"];
+  "iterm-orchestrator.image.built" -> "iterm-orchestrator.remote.lifecycle";
+}
