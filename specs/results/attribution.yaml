@@ -332,6 +332,17 @@ catch:
     could_not_have_caught: "FakeIterm records the command string verbatim, so the container graph cannot see tty truncation"
     skill_change: none
 
+  - id: ITO-HOST-CODEX-FORK-SANDBOX
+    summary: "Every query_session on a Codex session exited 2: `-s read-only` was passed to `codex exec fork`, which has no --sandbox flag on codex-cli 0.164.0."
+    anchor: UNMODELED/codex-query-argv
+    channel: host-smoke
+    channel_note: "issue #8; reproduced by hand: `error: unexpected argument '-s' found`"
+    area: "agent::query_codex argv order (the sandbox is an option of the parent `codex exec`)"
+    fixed_by: "src/agent.rs codex_fork_command puts `-s read-only` before `fork`; hand run against a real session exits 0 with `sandbox: read-only`"
+    pinned_by: "agent::tests::codex_fork_sandbox_on_exec"
+    could_not_have_caught: "the container graph's fake agent never runs the real codex CLI, so its argument parser is not exercised"
+    skill_change: none
+
 reach:
   - invariant: Rundown.UserPanePreserved
     enforced_on:

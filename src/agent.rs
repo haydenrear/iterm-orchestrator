@@ -783,26 +783,32 @@ pub async fn query_session(cfg: &Config, s: &SessionRecord, prompt: &str) -> Res
     )))
 }
 
-async fn query_codex(cwd: &str, id: &str, prompt: &str) -> Result<String> {
-    let out_file = std::env::temp_dir().join(format!("iterm-orchestrator-codex-{}.txt", uuid_v4()));
+/// `codex exec fork` has no `--sandbox`; the sandbox belongs to the parent `exec` (codex-cli 0.164).
+fn codex_fork_command(id: &str, out_file: &std::path::Path, prompt: &str) -> Command {
     let mut c = Command::new("codex");
     c.args([
         "exec",
+        "-s",
+        "read-only",
         "fork",
         id,
         "--ephemeral",
-        "-s",
-        "read-only",
         "--skip-git-repo-check",
         "-o",
     ])
-    .arg(&out_file)
-    .arg(prompt)
-    .current_dir(cwd)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    .arg(out_file)
+    .arg(prompt);
+    c
+}
+
+async fn query_codex(cwd: &str, id: &str, prompt: &str) -> Result<String> {
+    let out_file = std::env::temp_dir().join(format!("iterm-orchestrator-codex-{}.txt", uuid_v4()));
+    let mut c = codex_fork_command(id, &out_file, prompt);
+    c.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(300), c.output())
         .await
         .map_err(|_| anyhow!("codex fork timed out"))??;
@@ -869,6 +875,31 @@ mod tests {
         assert!(args(&inter).contains(&"--session-id".to_string()));
         assert!(save.is_some());
         assert!(mcp_config_path().exists());
+    }
+
+    #[test]
+    fn codex_fork_sandbox_on_exec() {
+        let c = codex_fork_command("01a16ff1", std::path::Path::new("/t/out.txt"), "say hi");
+        let a: Vec<String> = c
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            a,
+            [
+                "exec",
+                "-s",
+                "read-only",
+                "fork",
+                "01a16ff1",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "-o",
+                "/t/out.txt",
+                "say hi"
+            ]
+        );
     }
 
     #[test]
