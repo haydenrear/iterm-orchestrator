@@ -187,7 +187,7 @@ end tell"#.to_string();
     }
 
     async fn open_tab(&self, dir: &str, command: &str, name: Option<&str>) -> Result<String> {
-        let cd = format!("cd {} && {}", shell_quote(dir), command);
+        let cd = typed_launch(&format!("cd {} && {}", shell_quote(dir), command))?;
         let rename = name
             .map(|n| format!("set name of s to {}\n", quote(n)))
             .unwrap_or_default();
@@ -217,6 +217,32 @@ end tell"#,
             .await;
         matches!(out, Ok(o) if o.status.success())
     }
+}
+
+/// A new tab's text arrives before zsh's line editor owns the tty, so the kernel's canonical
+/// line buffer (MAX_CANON, 1024 bytes on macOS) silently truncates a longer line mid-quote.
+const MAX_TYPED_LINE: usize = 900;
+
+/// The line to type into a fresh tab: `line` itself when it fits, otherwise a short command
+/// running it from a self-deleting launcher script.
+fn typed_launch(line: &str) -> Result<String> {
+    if line.len() <= MAX_TYPED_LINE {
+        return Ok(line.to_string());
+    }
+    let dir = crate::config::home_dir().join("agent").join("launch");
+    std::fs::create_dir_all(&dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("{nanos}-{}.sh", std::process::id()));
+    std::fs::write(&path, launcher_script(line))
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(format!("/bin/sh {}", shell_quote(&path.to_string_lossy())))
+}
+
+fn launcher_script(line: &str) -> String {
+    format!("#!/bin/sh\nrm -f \"$0\"\n{line}\n")
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -325,6 +351,21 @@ mod tests {
         assert!(s[0].processing && !s[0].at_prompt);
         assert_eq!(s[1].tab, 3);
         assert!(s[1].at_prompt);
+    }
+
+    #[test]
+    fn long_tab_commands_run_from_a_launcher() {
+        assert_eq!(typed_launch("echo hi").unwrap(), "echo hi");
+        let arg = "x".repeat(1500);
+        let line = format!("printf %s {}", shell_quote(&format!("You {arg}")));
+        let path = std::env::temp_dir().join(format!("iterm-launch-{}.sh", std::process::id()));
+        std::fs::write(&path, launcher_script(&line)).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("You {arg}"));
+        assert!(!path.exists(), "launcher removes itself");
     }
 
     #[test]

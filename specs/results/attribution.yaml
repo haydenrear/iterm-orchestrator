@@ -321,6 +321,17 @@ catch:
     pinned_by: iterm-orchestrator.remote.lifecycle closed_tab_is_not_live
     skill_change: none
 
+  - id: ITO-HOST-TAB-TRUNCATION
+    summary: "The 21:00 daily Remote Control tab never started Claude: the typed launch line was cut at 1024 bytes mid-quote and the shell waited at a quote continuation."
+    anchor: UNMODELED/tab-launch-typing
+    channel: host-smoke
+    channel_note: "user saw the half-typed command in the tab; the cut was exactly 1024 bytes"
+    area: "AppleScript open_tab `write text` lands before zsh's line editor owns the tty, so macOS canonical input (MAX_CANON 1024) truncates; each --add-dir grows the line"
+    fixed_by: "src/iterm.rs typed_launch runs lines over 900 bytes from a self-deleting launcher script"
+    pinned_by: "iterm::tests::long_tab_commands_run_from_a_launcher"
+    could_not_have_caught: "FakeIterm records the command string verbatim, so the container graph cannot see tty truncation"
+    skill_change: none
+
 reach:
   - invariant: Rundown.UserPanePreserved
     enforced_on:
