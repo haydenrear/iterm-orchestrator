@@ -54,32 +54,62 @@ pub const ENTER: &str = "\r";
 /// Pause between typing text and pressing Enter.
 const SUBMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Whether `text`, already followed by Enter, still sits on the agent's input line: the last
-/// prompt line on screen (Codex `›`, Claude Code `>` / `❯`) and below it hold the start or end
-/// of the text, or a collapsed paste. Whitespace and box borders are ignored so wrapping doesn't
-/// matter. With no prompt line on screen it can't tell and says no.
-pub fn still_on_input_line(screen: &str, text: &str) -> bool {
-    fn squash(s: &str) -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && !"│╭╮╰╯─|".contains(*c))
-            .collect()
-    }
+/// Shortest text (ignoring whitespace) `still_on_input_line` will judge: a short answer such
+/// as `1` or `yes` also matches hint and status lines by chance.
+const MIN_JUDGED_CHARS: usize = 8;
+
+/// Whether `text`, already followed by Enter, still sits in an agent's composer: the last prompt
+/// line on screen (Codex `›`, Claude Code `>` / `❯`) and the lines continuing it, up to a blank
+/// line or a box border, hold the start or end of the text, or a collapsed paste. Whitespace and
+/// box borders are ignored so wrapping doesn't matter. `None` when it can't tell: no prompt line
+/// on screen, or a text too short to recognise.
+pub fn still_on_input_line(screen: &str, text: &str) -> Option<bool> {
     let want: Vec<char> = squash(text).chars().collect();
-    if want.is_empty() {
-        return false;
+    if want.len() < MIN_JUDGED_CHARS {
+        return None;
     }
-    let lines: Vec<&str> = screen.lines().collect();
-    let Some(start) = lines.iter().rposition(|l| {
-        let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '│' || c == '|');
-        l.starts_with('›') || l.starts_with('>') || l.starts_with('❯')
-    }) else {
-        return false;
-    };
-    let region = squash(&lines[start..].join("\n"));
+    let composer = composer(screen)?;
     let n = want.len().min(24);
     let head: String = want[..n].iter().collect();
     let tail: String = want[want.len() - n..].iter().collect();
-    region.contains(&head) || region.contains(&tail) || region.contains("[Pasted")
+    Some(composer.contains(&head) || composer.contains(&tail) || composer.contains("[Pasted"))
+}
+
+/// Whether the composer holds `text` and nothing else (or only a collapsed paste), so pressing
+/// Enter again can't send anything the user typed.
+pub fn composer_holds_only(screen: &str, text: &str) -> bool {
+    let Some(c) = composer(screen) else {
+        return false;
+    };
+    let body: String = c.chars().skip(1).collect();
+    body == squash(text) || (body.starts_with("[Pasted") && body.ends_with(']'))
+}
+
+const BORDERS: &str = "│╭╮╰╯─━|";
+
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !BORDERS.contains(*c))
+        .collect()
+}
+
+/// The squashed composer, starting with its prompt glyph: the last prompt line on screen and the
+/// lines continuing it, up to a blank line or a box border.
+fn composer(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let start = lines.iter().rposition(|l| {
+        let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '│' || c == '|');
+        l.starts_with('›') || l.starts_with('>') || l.starts_with('❯')
+    })?;
+    let ends_composer = |l: &&str| {
+        let t = l.trim();
+        t.is_empty() || t.starts_with('╰') || t.chars().all(|c| BORDERS.contains(c))
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(ends_composer)
+        .map_or(lines.len(), |i| start + 1 + i);
+    Some(squash(&lines[start..end].join("\n")))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -443,20 +473,42 @@ mod tests {
         let text = "Review this session for self-improvement findings and report them.";
         // Codex: typed but not submitted, wrapped across lines.
         let codex = "• Ran tests\n\n› Review this session for self-improvement\n  findings and report them.\n\n  ⏎ send   ⌃J newline";
-        assert!(still_on_input_line(codex, text));
+        assert_eq!(still_on_input_line(codex, text), Some(true));
         // Codex collapsed a burst into a paste placeholder.
-        assert!(still_on_input_line("› [Pasted Content 1204 chars]\n", text));
-        // Claude Code input box.
+        assert_eq!(
+            still_on_input_line("› [Pasted Content 1204 chars]\n", text),
+            Some(true)
+        );
+        // Claude Code input box, old and new style.
         let claude = "╭────────╮\n│ > Review this session for self-improvement findings and report them. │\n╰────────╯";
-        assert!(still_on_input_line(claude, text));
-        // Submitted: the text is in the history, the input line below it is empty.
+        assert_eq!(still_on_input_line(claude, text), Some(true));
+        let claude_rules = "────────\n> Review this session for self-improvement findings and report them.\n────────\n  ? for shortcuts";
+        assert_eq!(still_on_input_line(claude_rules, text), Some(true));
+        // Submitted: the text is in the history, the composer below it is empty.
         let codex_sent = "› Review this session for self-improvement findings and report them.\n\n• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything\n";
-        assert!(!still_on_input_line(codex_sent, text));
+        assert_eq!(still_on_input_line(codex_sent, text), Some(false));
         let claude_sent = "> Review this session for self-improvement findings and report them.\n\n⏺ Reading…\n╭──╮\n│ >  │\n╰──╯";
-        assert!(!still_on_input_line(claude_sent, text));
-        // Nothing to judge.
-        assert!(!still_on_input_line("$ ls\nfoo\n", text));
-        assert!(!still_on_input_line(codex, "  "));
+        assert_eq!(still_on_input_line(claude_sent, text), Some(false));
+        // Text that only appears in the hint lines below the composer is not in the composer.
+        let hints = "› \n\n  Report self-improvement findings ⏎ send\n";
+        assert_eq!(
+            still_on_input_line(hints, "Report self-improvement findings"),
+            Some(false)
+        );
+        // Nothing to judge: no prompt line, or a text too short to recognise.
+        assert_eq!(still_on_input_line("$ ls\nfoo\n", text), None);
+        assert_eq!(still_on_input_line(codex, "  "), None);
+        assert_eq!(
+            still_on_input_line("› \n\n  1 yes ? for shortcuts\n", "yes"),
+            None
+        );
+        // A retry Enter is safe only when the composer holds our text alone.
+        assert!(composer_holds_only(codex, text));
+        assert!(composer_holds_only(claude, text));
+        assert!(composer_holds_only("› [Pasted Content 1204 chars]\n", text));
+        let user_typing =
+            "› Review this session for self-improvement\n  findings and report them. also che\n";
+        assert!(!composer_holds_only(user_typing, text));
     }
 }
 
@@ -492,7 +544,7 @@ impl FakeIterm {
     fn path(&self) -> std::path::PathBuf {
         self.dir.join("sessions.json")
     }
-    fn load(&self) -> Result<Vec<FakeSession>> {
+    pub(crate) fn load(&self) -> Result<Vec<FakeSession>> {
         let text = std::fs::read_to_string(self.path()).unwrap_or_else(|_| "[]".into());
         serde_json::from_str(&text).context("parse fake sessions.json")
     }

@@ -322,13 +322,17 @@ async fn nudge<I: Iterm + Clone + 'static>(
         .await
         .map_err(internal)?;
     let written = w.written;
-    let _ = app.watcher.store.log_invariant(
-        &req.prompt,
-        Some(&p.id),
-        if written { "nudged_manual" } else { "refused" },
-        "",
-    );
-    if written {
+    // Typed but still on the input line: not done, so the action keeps its status.
+    let outcome = match (written, w.submitted) {
+        (false, _) => "refused",
+        (true, Some(false)) => "nudged_unsubmitted",
+        (true, _) => "nudged_manual",
+    };
+    let _ = app
+        .watcher
+        .store
+        .log_invariant(&req.prompt, Some(&p.id), outcome, "");
+    if outcome == "nudged_manual" {
         let mut book = app.watcher.sessions.write().await;
         if let Some(r) = book.by_pane_mut(&p.id) {
             r.set_action(

@@ -349,12 +349,15 @@ catch:
     channel: host-smoke
     channel_note: "issue #17; daily run session 24069623, pane 5EEE9728 after reopen_session ran `codex resume`"
     area: "AppleScript `write text` sent text and newline as one burst; Codex's TUI took it as a paste, so the newline never acted as Enter"
-    fixed_by: "src/iterm.rs write_text types the text, waits 300 ms, sends a lone CR; src/watcher.rs write_submit re-reads the screen after policy.submit_verify_ms, presses Enter once more (through the guard) if the text is still on the input line, and reports submitted"
+    fixed_by: "src/iterm.rs write_text types the text, waits 300 ms, sends a lone CR. src/watcher.rs write_submit, for agent panes only, re-reads the screen after policy.submit_verify_ms; if the text is still in the composer, the composer holds only that text, iTerm2 freshly reports the pane not processing, and the guard passes, it presses Enter once more. It reports submitted true/false/null. A per-pane lock serialises writes. Shell panes get one Enter (review of PR #18: a `❯` prompt echo looked like unsent text)."
     pinned_by:
       - "iterm::fake_tests::fake_round_trip (text and Enter are two writes)"
-      - "iterm::tests::detects_text_left_on_input_line"
+      - "iterm::tests::detects_text_left_on_input_line (composer only, short texts unjudged, user typing)"
       - "watcher::tests::write_types_text_then_a_separate_enter"
       - "watcher::tests::write_presses_enter_again_when_text_stays_on_input_line"
+      - "watcher::tests::shell_panes_get_one_enter_even_when_the_echo_looks_unsent"
+      - "watcher::tests::no_retry_when_the_user_is_typing_in_the_composer"
+      - "watcher::tests::no_retry_once_iterm_reports_the_pane_busy"
       - "watcher::tests::refused_write_types_nothing_and_force_bypasses_the_guard"
     could_not_have_caught: "FakeIterm has no TUI: it neither treats a burst as a paste nor clears the input line on Enter, so only the write sequence and the re-read decision are pinned, not Codex's real behaviour"
     skill_change: none

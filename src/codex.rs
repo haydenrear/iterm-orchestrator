@@ -340,8 +340,8 @@ pub fn turn_open(path: &str) -> bool {
     let (lines, _) = read_new(path, Some(len.saturating_sub(1 << 20)));
     lines
         .iter()
-        .filter_map(|l| parse_line(l))
-        .last()
+        .rev()
+        .find_map(|l| parse_line(l))
         .map(|e| matches!(e, RolloutEvent::Prompt(_)))
         .unwrap_or(false)
 }

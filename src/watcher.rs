@@ -66,12 +66,13 @@ pub type ProjectBook = Arc<RwLock<Projects>>;
 type CwdCache =
     Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Option<(String, GitInfo)>)>>>;
 
-/// What a guarded write did. `written`: it passed the guard and was typed. `submitted`: the
-/// text left the input line after Enter (and at most one more Enter); false when not written.
+/// What a guarded write did. `written`: it passed the guard and was typed. `submitted`: whether
+/// the text left the agent's input line after Enter (and at most one more Enter); `None` when
+/// not written or not checked (a shell or unknown pane, a short text, an unreadable screen).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Written {
     pub written: bool,
-    pub submitted: bool,
+    pub submitted: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -92,6 +93,9 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     /// Sessions a tab left for another Codex thread (a new Codex process, or `/resume`),
     /// deactivated after the poll.
     superseded: Arc<std::sync::Mutex<Vec<String>>>,
+    /// One lock per pane, held across a whole `write_submit` (text, pause, Enter, check, retry)
+    /// so two writers can't interleave their keys into one prompt.
+    write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
@@ -119,6 +123,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             projects: Arc::new(RwLock::new(projects)),
             signals: tx,
             cwd_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            write_locks: Arc::default(),
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
             superseded: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -687,10 +692,17 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         self.write_submit(pane_id, text, false).await
     }
 
-    /// Type `text` and press Enter, guarded unless `force`. Then check it was submitted: after
-    /// `policy.submit_verify_ms`, if the text still sits on the input line, press Enter once
-    /// more (again through the guard unless `force`) and report whether that took.
+    /// Type `text` and press Enter, guarded unless `force`. In an agent pane, then check it was
+    /// submitted: after `policy.submit_verify_ms`, if the text still sits in the composer and
+    /// iTerm2 doesn't report the pane busy, press Enter once more (through the guard unless
+    /// `force`). Shell panes get one Enter only: the prompt echo of a running command looks like
+    /// unsent text, and a second Enter would go to that command.
     pub async fn write_submit(&self, pane_id: &str, text: &str, force: bool) -> Result<Written> {
+        let lock = {
+            let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.entry(pane_id.to_string()).or_default().clone()
+        };
+        let _held = lock.lock().await;
         if !force && !self.writable(pane_id).await? {
             let _ = self
                 .store
@@ -700,8 +712,16 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         self.iterm.write_text(pane_id, text, true).await?;
         let kind = if force { "write_forced" } else { "write" };
         let _ = self.store.event(kind, Some(pane_id), text);
-        let submitted = self.verify_submitted(pane_id, text, force).await;
-        if !submitted {
+        let agent = {
+            let reg = self.registry.read().await;
+            reg.get(pane_id).is_some_and(|p| p.provider.is_agent())
+        };
+        let submitted = if agent {
+            self.verify_submitted(pane_id, text, force).await
+        } else {
+            None
+        };
+        if submitted == Some(false) {
             let _ = self.store.event(
                 "write_unsubmitted",
                 Some(pane_id),
@@ -714,23 +734,34 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         })
     }
 
-    async fn verify_submitted(&self, pane_id: &str, text: &str, force: bool) -> bool {
+    async fn verify_submitted(&self, pane_id: &str, text: &str, force: bool) -> Option<bool> {
         let wait = std::time::Duration::from_millis(self.cfg.policy.submit_verify_ms);
-        let pending = || async {
+        let screen = || async {
             tokio::time::sleep(wait).await;
-            match self.iterm.contents(pane_id).await {
-                Ok(screen) => crate::iterm::still_on_input_line(&screen, text),
-                Err(e) => {
-                    tracing::warn!("re-read {pane_id} after write: {e:#}");
-                    false
-                }
-            }
+            self.iterm
+                .contents(pane_id)
+                .await
+                .map_err(|e| tracing::warn!("re-read {pane_id} after write: {e:#}"))
+                .ok()
         };
-        if !pending().await {
-            return true;
+        let first = screen().await?;
+        if !crate::iterm::still_on_input_line(&first, text)? {
+            return Some(true);
+        }
+        // Anything else in the composer is the user typing: Enter would send their words too.
+        if !crate::iterm::composer_holds_only(&first, text) {
+            return Some(false);
+        }
+        // The registry is up to `poll_secs` old and predates the first Enter; ask iTerm2.
+        let busy = match self.iterm.list_sessions().await {
+            Ok(v) => v.iter().any(|s| s.id == pane_id && s.processing),
+            Err(_) => true,
+        };
+        if busy {
+            return None;
         }
         if !force && !self.writable(pane_id).await.unwrap_or(false) {
-            return false;
+            return Some(false);
         }
         if let Err(e) = self
             .iterm
@@ -738,10 +769,11 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             .await
         {
             tracing::warn!("second Enter into {pane_id}: {e:#}");
-            return false;
+            return Some(false);
         }
         let _ = self.store.event("write_enter_retry", Some(pane_id), "");
-        !pending().await
+        let after = screen().await?;
+        crate::iterm::still_on_input_line(&after, text).map(|still| !still)
     }
 
     pub async fn run(self) {
@@ -775,7 +807,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                     .store
                     .event("docker", None, &format!("ok={ok} failures={failures}"));
             }
-            if ok && before > 0 || !ok {
+            if !ok || before > 0 {
                 self.emit(Signal::DockerHealth {
                     ok,
                     consecutive_failures: failures,
@@ -1163,9 +1195,9 @@ mod tests {
         ));
     }
 
-    /// A watcher whose fake iTerm has one idle Codex pane `P` showing `screen`, checking
+    /// A watcher whose fake iTerm has one idle pane `P` of `provider` showing `screen`, checking
     /// submission without waiting.
-    fn write_rig(screen: &str) -> Rig {
+    fn write_rig(provider: Provider, screen: &str) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeIterm {
             dir: dir.path().join("fake"),
@@ -1191,13 +1223,18 @@ mod tests {
                 id: "P".into(),
                 window: 1,
                 tab: 1,
-                name: "codex".into(),
+                name: "pane".into(),
                 tty: "/dev/ttys001".into(),
                 processing: false,
                 at_prompt: false,
             };
             let mut p = PaneHistory::new(&s, Utc::now());
-            p.state = PaneState::IdleAgent;
+            p.provider = provider;
+            p.state = if provider.is_agent() {
+                PaneState::IdleAgent
+            } else {
+                PaneState::IdleShell
+            };
             w.registry.try_write().unwrap().insert("P".into(), p);
         }
         Rig { w, _dir: dir }
@@ -1220,13 +1257,13 @@ mod tests {
 
     #[tokio::test]
     async fn write_types_text_then_a_separate_enter() {
-        let r = write_rig("• Done.\n\n› Ask Codex to do anything\n");
+        let r = write_rig(Provider::Codex, "• Done.\n\n› Ask Codex to do anything\n");
         let w = r.w.safe_write("P", PROMPT).await.unwrap();
         assert_eq!(
             w,
             Written {
                 written: true,
-                submitted: true
+                submitted: Some(true)
             }
         );
         assert_eq!(typed(&r), [PROMPT, "\r"]);
@@ -1234,11 +1271,15 @@ mod tests {
 
     #[tokio::test]
     async fn write_presses_enter_again_when_text_stays_on_input_line() {
-        let r = write_rig(&format!("• Done.\n\n› {PROMPT}\n\n  ⏎ send\n"));
+        let r = write_rig(
+            Provider::Codex,
+            &format!("• Done.\n\n› {PROMPT}\n\n  ⏎ send\n"),
+        );
         let w = r.w.safe_write("P", PROMPT).await.unwrap();
         assert!(w.written);
-        assert!(
-            !w.submitted,
+        assert_eq!(
+            w.submitted,
+            Some(false),
             "the fake screen never clears, so it reports unsubmitted"
         );
         assert_eq!(typed(&r), [PROMPT, "\r", "\r"], "exactly one extra Enter");
@@ -1248,8 +1289,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shell_panes_get_one_enter_even_when_the_echo_looks_unsent() {
+        // starship/pure `❯` prompt: the running command's echo matches the text.
+        let r = write_rig(
+            Provider::Shell,
+            "❯ make deploy\nbuilding…\nProceed? [Y/n]\n",
+        );
+        let w = r.w.safe_write("P", "make deploy").await.unwrap();
+        assert_eq!(
+            w,
+            Written {
+                written: true,
+                submitted: None
+            }
+        );
+        assert_eq!(typed(&r), ["make deploy", "\r"]);
+    }
+
+    #[tokio::test]
+    async fn no_retry_when_the_user_is_typing_in_the_composer() {
+        let r = write_rig(Provider::Codex, &format!("› {PROMPT} and also che\n"));
+        let w = r.w.safe_write("P", PROMPT).await.unwrap();
+        assert_eq!(w.submitted, Some(false));
+        assert_eq!(typed(&r), [PROMPT, "\r"], "no Enter over the user's words");
+    }
+
+    #[tokio::test]
+    async fn no_retry_once_iterm_reports_the_pane_busy() {
+        // The registry still says idle; iTerm2 already says processing.
+        let r = write_rig(Provider::Codex, &format!("› {PROMPT}\n"));
+        let mut v = r.w.iterm.load().unwrap();
+        v[0].processing = true;
+        r.w.iterm.save(&v).unwrap();
+        let w = r.w.safe_write("P", PROMPT).await.unwrap();
+        assert_eq!(w.submitted, None);
+        assert_eq!(typed(&r), [PROMPT, "\r"]);
+    }
+
+    #[tokio::test]
     async fn refused_write_types_nothing_and_force_bypasses_the_guard() {
-        let r = write_rig("› \n");
+        let r = write_rig(Provider::Codex, "› \n");
         r.w.registry.write().await.get_mut("P").unwrap().state = PaneState::Working;
         assert_eq!(
             r.w.safe_write("P", PROMPT).await.unwrap(),
@@ -1257,7 +1336,8 @@ mod tests {
         );
         assert!(typed(&r).is_empty());
         let w = r.w.write_submit("P", PROMPT, true).await.unwrap();
-        assert!(w.written && w.submitted);
+        assert!(w.written);
+        assert_eq!(w.submitted, Some(true));
         assert_eq!(typed(&r), [PROMPT, "\r"]);
     }
 }
