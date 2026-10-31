@@ -534,7 +534,7 @@ mod tests {
         s.save(&pane_key("P1")).unwrap();
         let id = s.bind("P1", "real-id", now);
         assert_eq!(id, "real-id");
-        assert!(s.map.get(&pane_key("P1")).is_none());
+        assert!(!s.map.contains_key(&pane_key("P1")));
         assert_eq!(s.by_pane("P1").unwrap().user_prompts, 1);
         s.save("real-id").unwrap();
         let again = Sessions::load(dir.path()).unwrap();
