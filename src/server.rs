@@ -285,26 +285,17 @@ async fn send<I: Iterm + Clone + 'static>(
     let panes = app.watcher.panes().await;
     let p = resolve_pane(&panes, &req.pane)
         .ok_or_else(|| bad(format!("no pane matches {:?}", req.pane)))?;
-    let written = if req.force {
-        app.watcher
-            .iterm
-            .write_text(&p.id, &req.text, true)
-            .await
-            .map_err(internal)?;
-        let _ = app
-            .watcher
-            .store
-            .event("write_forced", Some(&p.id), &req.text);
-        true
-    } else {
-        app.watcher
-            .safe_write(&p.id, &req.text)
-            .await
-            .map_err(internal)?
-    };
-    Ok(Json(
-        serde_json::json!({ "pane": p.id, "name": p.name, "written": written }),
-    ))
+    let w = app
+        .watcher
+        .write_submit(&p.id, &req.text, req.force)
+        .await
+        .map_err(internal)?;
+    Ok(Json(serde_json::json!({
+        "pane": p.id,
+        "name": p.name,
+        "written": w.written,
+        "submitted": w.submitted,
+    })))
 }
 
 async fn nudge<I: Iterm + Clone + 'static>(
@@ -325,11 +316,12 @@ async fn nudge<I: Iterm + Clone + 'static>(
     let panes = app.watcher.panes().await;
     let p = resolve_pane(&panes, &req.pane)
         .ok_or_else(|| bad(format!("no pane matches {:?}", req.pane)))?;
-    let written = app
+    let w = app
         .watcher
         .safe_write(&p.id, &prompt)
         .await
         .map_err(internal)?;
+    let written = w.written;
     let _ = app.watcher.store.log_invariant(
         &req.prompt,
         Some(&p.id),
@@ -350,7 +342,7 @@ async fn nudge<I: Iterm + Clone + 'static>(
         }
     }
     Ok(Json(
-        serde_json::json!({ "pane": p.id, "written": written }),
+        serde_json::json!({ "pane": p.id, "written": written, "submitted": w.submitted }),
     ))
 }
 

@@ -160,6 +160,9 @@ pub struct PolicyConfig {
     /// Let the agent create worktrees and start agents in new iTerm tabs.
     pub spawn_agents: bool,
     pub max_spawned_per_day: usize,
+    /// After typing a prompt and pressing Enter, wait this long, re-read the screen, and press
+    /// Enter once more if the text is still on the input line.
+    pub submit_verify_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +372,7 @@ impl Default for PolicyConfig {
             notify_turn_secs: 600,
             spawn_agents: true,
             max_spawned_per_day: 6,
+            submit_verify_ms: 1000,
         }
     }
 }

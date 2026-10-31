@@ -66,6 +66,14 @@ pub type ProjectBook = Arc<RwLock<Projects>>;
 type CwdCache =
     Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Option<(String, GitInfo)>)>>>;
 
+/// What a guarded write did. `written`: it passed the guard and was typed. `submitted`: the
+/// text left the input line after Enter (and at most one more Enter); false when not written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    pub written: bool,
+    pub submitted: bool,
+}
+
 #[derive(Clone)]
 pub struct Watcher<I: Iterm + Clone + 'static> {
     pub cfg: Arc<Config>,
@@ -661,28 +669,79 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         }
     }
 
+    /// Whether the "user takes precedence" rule lets us type into a pane now: the agent is idle
+    /// and the user has not touched it recently.
+    async fn writable(&self, pane_id: &str) -> Result<bool> {
+        let reg = self.registry.read().await;
+        let Some(p) = reg.get(pane_id) else {
+            anyhow::bail!("unknown pane {pane_id}")
+        };
+        let quiet = !p.user_recently_active(self.cfg.policy.user_quiet_secs as i64, Utc::now());
+        let idle = matches!(p.state, PaneState::IdleAgent | PaneState::IdleShell);
+        Ok(quiet && idle && !p.processing)
+    }
+
     /// Type into a pane only when the agent is idle and the user has not touched it recently.
     /// This is the "user takes precedence" rule; every write goes through here.
-    pub async fn safe_write(&self, pane_id: &str, text: &str) -> Result<bool> {
-        let now = Utc::now();
-        let ok = {
-            let reg = self.registry.read().await;
-            let Some(p) = reg.get(pane_id) else {
-                anyhow::bail!("unknown pane {pane_id}")
-            };
-            let quiet = !p.user_recently_active(self.cfg.policy.user_quiet_secs as i64, now);
-            let idle = matches!(p.state, PaneState::IdleAgent | PaneState::IdleShell);
-            quiet && idle && !p.processing
-        };
-        if !ok {
+    pub async fn safe_write(&self, pane_id: &str, text: &str) -> Result<Written> {
+        self.write_submit(pane_id, text, false).await
+    }
+
+    /// Type `text` and press Enter, guarded unless `force`. Then check it was submitted: after
+    /// `policy.submit_verify_ms`, if the text still sits on the input line, press Enter once
+    /// more (again through the guard unless `force`) and report whether that took.
+    pub async fn write_submit(&self, pane_id: &str, text: &str, force: bool) -> Result<Written> {
+        if !force && !self.writable(pane_id).await? {
             let _ = self
                 .store
                 .event("write_refused", Some(pane_id), "pane busy or user active");
-            return Ok(false);
+            return Ok(Written::default());
         }
         self.iterm.write_text(pane_id, text, true).await?;
-        let _ = self.store.event("write", Some(pane_id), text);
-        Ok(true)
+        let kind = if force { "write_forced" } else { "write" };
+        let _ = self.store.event(kind, Some(pane_id), text);
+        let submitted = self.verify_submitted(pane_id, text, force).await;
+        if !submitted {
+            let _ = self.store.event(
+                "write_unsubmitted",
+                Some(pane_id),
+                "text still on the input line after Enter twice",
+            );
+        }
+        Ok(Written {
+            written: true,
+            submitted,
+        })
+    }
+
+    async fn verify_submitted(&self, pane_id: &str, text: &str, force: bool) -> bool {
+        let wait = std::time::Duration::from_millis(self.cfg.policy.submit_verify_ms);
+        let pending = || async {
+            tokio::time::sleep(wait).await;
+            match self.iterm.contents(pane_id).await {
+                Ok(screen) => crate::iterm::still_on_input_line(&screen, text),
+                Err(e) => {
+                    tracing::warn!("re-read {pane_id} after write: {e:#}");
+                    false
+                }
+            }
+        };
+        if !pending().await {
+            return true;
+        }
+        if !force && !self.writable(pane_id).await.unwrap_or(false) {
+            return false;
+        }
+        if let Err(e) = self
+            .iterm
+            .write_text(pane_id, crate::iterm::ENTER, false)
+            .await
+        {
+            tracing::warn!("second Enter into {pane_id}: {e:#}");
+            return false;
+        }
+        let _ = self.store.event("write_enter_retry", Some(pane_id), "");
+        !pending().await
     }
 
     pub async fn run(self) {
@@ -1102,5 +1161,103 @@ mod tests {
             PaneState::IdleAgent,
             PaneState::IdleAgent
         ));
+    }
+
+    /// A watcher whose fake iTerm has one idle Codex pane `P` showing `screen`, checking
+    /// submission without waiting.
+    fn write_rig(screen: &str) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeIterm {
+            dir: dir.path().join("fake"),
+        };
+        std::fs::create_dir_all(&fake.dir).unwrap();
+        fake.save(&[crate::iterm::FakeSession {
+            id: "P".into(),
+            screen: screen.into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.policy.submit_verify_ms = 0;
+        let w = Watcher::with_books(
+            Arc::new(cfg),
+            fake,
+            Store::open_in_memory().unwrap(),
+            Sessions::load(&dir.path().join("sessions")).unwrap(),
+            Projects::load(&dir.path().join("projects")).unwrap(),
+        );
+        {
+            let s = crate::iterm::Session {
+                id: "P".into(),
+                window: 1,
+                tab: 1,
+                name: "codex".into(),
+                tty: "/dev/ttys001".into(),
+                processing: false,
+                at_prompt: false,
+            };
+            let mut p = PaneHistory::new(&s, Utc::now());
+            p.state = PaneState::IdleAgent;
+            w.registry.try_write().unwrap().insert("P".into(), p);
+        }
+        Rig { w, _dir: dir }
+    }
+
+    fn typed(r: &Rig) -> Vec<String> {
+        std::fs::read_to_string(r.w.iterm.dir.join("writes.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    const PROMPT: &str = "Report self-improvement findings for this session.";
+
+    #[tokio::test]
+    async fn write_types_text_then_a_separate_enter() {
+        let r = write_rig("• Done.\n\n› Ask Codex to do anything\n");
+        let w = r.w.safe_write("P", PROMPT).await.unwrap();
+        assert_eq!(
+            w,
+            Written {
+                written: true,
+                submitted: true
+            }
+        );
+        assert_eq!(typed(&r), [PROMPT, "\r"]);
+    }
+
+    #[tokio::test]
+    async fn write_presses_enter_again_when_text_stays_on_input_line() {
+        let r = write_rig(&format!("• Done.\n\n› {PROMPT}\n\n  ⏎ send\n"));
+        let w = r.w.safe_write("P", PROMPT).await.unwrap();
+        assert!(w.written);
+        assert!(
+            !w.submitted,
+            "the fake screen never clears, so it reports unsubmitted"
+        );
+        assert_eq!(typed(&r), [PROMPT, "\r", "\r"], "exactly one extra Enter");
+        let events = r.w.store.recent_events(20).unwrap();
+        assert!(events.iter().any(|e| e.kind == "write_enter_retry"));
+        assert!(events.iter().any(|e| e.kind == "write_unsubmitted"));
+    }
+
+    #[tokio::test]
+    async fn refused_write_types_nothing_and_force_bypasses_the_guard() {
+        let r = write_rig("› \n");
+        r.w.registry.write().await.get_mut("P").unwrap().state = PaneState::Working;
+        assert_eq!(
+            r.w.safe_write("P", PROMPT).await.unwrap(),
+            Written::default()
+        );
+        assert!(typed(&r).is_empty());
+        let w = r.w.write_submit("P", PROMPT, true).await.unwrap();
+        assert!(w.written && w.submitted);
+        assert_eq!(typed(&r), [PROMPT, "\r"]);
     }
 }

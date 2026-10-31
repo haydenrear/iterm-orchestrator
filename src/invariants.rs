@@ -265,11 +265,18 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
         let (status, detail) = match (a.mode.as_str(), pane) {
             ("nudge", Some(p)) if !prompt.is_empty() => {
                 match self.watcher.safe_write(&p.id, prompt.trim()).await {
-                    Ok(true) => (
+                    Ok(w) if w.submitted => (
                         ActionStatus::Nudged,
                         format!("typed prompt `{}` into the pane", a.prompt),
                     ),
-                    Ok(false) => (
+                    Ok(w) if w.written => (
+                        ActionStatus::Nudged,
+                        format!(
+                            "typed prompt `{}` into the pane, but it still sits on the input line",
+                            a.prompt
+                        ),
+                    ),
+                    Ok(_) => (
                         ActionStatus::Pending,
                         format!("{hint}; pane busy or user active, left for the agent"),
                     ),

@@ -47,6 +47,41 @@ pub trait Iterm: Send + Sync {
     fn inspect(&self, s: &Session) -> impl Future<Output = TtyInfo> + Send;
 }
 
+/// Enter as a TUI reads it: a lone carriage return. `write_text(.., true)` sends it as a
+/// separate write after the text.
+pub const ENTER: &str = "\r";
+
+/// Pause between typing text and pressing Enter.
+const SUBMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether `text`, already followed by Enter, still sits on the agent's input line: the last
+/// prompt line on screen (Codex `›`, Claude Code `>` / `❯`) and below it hold the start or end
+/// of the text, or a collapsed paste. Whitespace and box borders are ignored so wrapping doesn't
+/// matter. With no prompt line on screen it can't tell and says no.
+pub fn still_on_input_line(screen: &str, text: &str) -> bool {
+    fn squash(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !"│╭╮╰╯─|".contains(*c))
+            .collect()
+    }
+    let want: Vec<char> = squash(text).chars().collect();
+    if want.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(start) = lines.iter().rposition(|l| {
+        let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '│' || c == '|');
+        l.starts_with('›') || l.starts_with('>') || l.starts_with('❯')
+    }) else {
+        return false;
+    };
+    let region = squash(&lines[start..].join("\n"));
+    let n = want.len().min(24);
+    let head: String = want[..n].iter().collect();
+    let tail: String = want[want.len() - n..].iter().collect();
+    region.contains(&head) || region.contains(&tail) || region.contains("[Pasted")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AppleScriptIterm;
 
@@ -130,6 +165,16 @@ pub fn parse_session_listing(raw: &str) -> Vec<Session> {
         .collect()
 }
 
+/// One `write text` of an AppleScript string expression, with no newline of its own.
+async fn write_keys(id: &str, literal: &str) -> Result<()> {
+    let script = format!(
+        "{}tell target to write text {} newline NO\nend tell",
+        find_session_prelude(id),
+        literal
+    );
+    osascript(&script).await.map(|_| ())
+}
+
 impl Iterm for AppleScriptIterm {
     async fn inspect(&self, s: &Session) -> TtyInfo {
         inspect_tty(&s.tty).await
@@ -166,14 +211,21 @@ end tell"#.to_string();
     }
 
     async fn write_text(&self, id: &str, text: &str, newline: bool) -> Result<()> {
-        let nl = if newline { "" } else { " newline NO" };
-        let script = format!(
-            "{}tell target to write text {}{}\nend tell",
-            find_session_prelude(id),
-            quote(text),
-            nl
-        );
-        osascript(&script).await.map(|_| ())
+        // `quote` drops CR, so a lone Enter is spelled as its character code.
+        const CR: &str = "(ASCII character 13)";
+        let literal = if text == ENTER {
+            CR.into()
+        } else {
+            quote(text)
+        };
+        write_keys(id, &literal).await?;
+        if newline {
+            // Text and newline in one burst reads as a paste in Codex: the newline lands in the
+            // input box instead of submitting it. Press Enter as its own, later keystroke.
+            tokio::time::sleep(SUBMIT_SETTLE).await;
+            write_keys(id, CR).await?;
+        }
+        Ok(())
     }
 
     async fn close_session(&self, id: &str) -> Result<()> {
@@ -385,6 +437,27 @@ mod tests {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("/Users/x/repo"), "/Users/x/repo");
     }
+
+    #[test]
+    fn detects_text_left_on_input_line() {
+        let text = "Review this session for self-improvement findings and report them.";
+        // Codex: typed but not submitted, wrapped across lines.
+        let codex = "• Ran tests\n\n› Review this session for self-improvement\n  findings and report them.\n\n  ⏎ send   ⌃J newline";
+        assert!(still_on_input_line(codex, text));
+        // Codex collapsed a burst into a paste placeholder.
+        assert!(still_on_input_line("› [Pasted Content 1204 chars]\n", text));
+        // Claude Code input box.
+        let claude = "╭────────╮\n│ > Review this session for self-improvement findings and report them. │\n╰────────╯";
+        assert!(still_on_input_line(claude, text));
+        // Submitted: the text is in the history, the input line below it is empty.
+        let codex_sent = "› Review this session for self-improvement findings and report them.\n\n• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything\n";
+        assert!(!still_on_input_line(codex_sent, text));
+        let claude_sent = "> Review this session for self-improvement findings and report them.\n\n⏺ Reading…\n╭──╮\n│ >  │\n╰──╯";
+        assert!(!still_on_input_line(claude_sent, text));
+        // Nothing to judge.
+        assert!(!still_on_input_line("$ ls\nfoo\n", text));
+        assert!(!still_on_input_line(codex, "  "));
+    }
 }
 
 // ---- Fake backend: a directory standing in for iTerm2, for tests and containers -------------
@@ -392,7 +465,8 @@ mod tests {
 /// `ITERM_ORCHESTRATOR_ITERM=fake` with `ITERM_ORCHESTRATOR_FAKE_ITERM_DIR=<dir>`:
 /// - `<dir>/sessions.json`: `[{id, name, tty, processing, at_prompt, cwd, command, screen}]`,
 ///   edited by the test to script panes;
-/// - `<dir>/writes.jsonl`: one `{id, text, at}` line per `write_text`;
+/// - `<dir>/writes.jsonl`: one `{id, text, at}` line per write; `write_text(.., true)` records
+///   the text and then a lone `"\r"` (Enter), as the real backend sends them;
 /// - close removes the entry; open_tab appends one.
 #[derive(Debug, Clone)]
 pub struct FakeIterm {
@@ -422,7 +496,7 @@ impl FakeIterm {
         let text = std::fs::read_to_string(self.path()).unwrap_or_else(|_| "[]".into());
         serde_json::from_str(&text).context("parse fake sessions.json")
     }
-    fn save(&self, v: &[FakeSession]) -> Result<()> {
+    pub(crate) fn save(&self, v: &[FakeSession]) -> Result<()> {
         let tmp = self.path().with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
         std::fs::rename(tmp, self.path())?;
@@ -454,7 +528,7 @@ impl Iterm for FakeIterm {
             .map(|f| f.screen)
             .ok_or_else(|| anyhow!("session not found"))
     }
-    async fn write_text(&self, id: &str, text: &str, _newline: bool) -> Result<()> {
+    async fn write_text(&self, id: &str, text: &str, newline: bool) -> Result<()> {
         use std::io::Write;
         if !self.load()?.iter().any(|f| f.id == id) {
             return Err(anyhow!("session not found"));
@@ -463,11 +537,14 @@ impl Iterm for FakeIterm {
             .create(true)
             .append(true)
             .open(self.dir.join("writes.jsonl"))?;
-        writeln!(
-            f,
-            "{}",
-            serde_json::json!({ "id": id, "text": text, "at": chrono::Utc::now().to_rfc3339() })
-        )?;
+        let keys: &[&str] = if newline { &[text, ENTER] } else { &[text] };
+        for k in keys {
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({ "id": id, "text": k, "at": chrono::Utc::now().to_rfc3339() })
+            )?;
+        }
         Ok(())
     }
     async fn close_session(&self, id: &str) -> Result<()> {
@@ -595,9 +672,17 @@ mod fake_tests {
         assert_eq!(f.list_sessions().await.unwrap().len(), 1);
         assert_eq!(f.contents("A").await.unwrap(), "hi");
         f.write_text("A", "yes", true).await.unwrap();
-        assert!(std::fs::read_to_string(dir.path().join("writes.jsonl"))
+        let writes: Vec<String> = std::fs::read_to_string(dir.path().join("writes.jsonl"))
             .unwrap()
-            .contains("\"yes\""));
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(writes, ["yes", ENTER], "text and Enter are separate writes");
         assert!(f.write_text("B", "no", true).await.is_err());
         let id = f
             .open_tab("/w", "claude --resume s", Some("n"))
