@@ -374,6 +374,7 @@ catch:
       - "codex::tests::threads_in_a_worktree_home_skip_sub_agents_and_guardians"
       - "codex::tests::a_thread_seen_in_two_homes_is_listed_once"
       - "project::tests::project_transcripts_include_a_worktree_codex_home"
+      - "manual scratch daemon (fake iTerm, real epic-10 home), recorded in specs/handoffs/codex-home-discovery.md"
     could_not_have_caught: "the container graph seeds one Codex home and the fake agent never runs skill-manager exec, so no second home exists there"
     skill_change: none
 

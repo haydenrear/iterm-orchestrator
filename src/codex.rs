@@ -59,7 +59,7 @@ pub fn tracked_dirs() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn homes_from(default: PathBuf, dirs: &[String], running: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn homes_from(default: PathBuf, dirs: &[String], running: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = vec![default];
     let local = dirs
         .iter()
@@ -86,16 +86,30 @@ fn running_homes() -> Vec<PathBuf> {
 fn homes_in_commands(ps: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for line in ps.lines() {
-        let exe = line.split_whitespace().next().unwrap_or("");
-        let Some(at) = exe.find("/.codex/packages/") else {
+        // `command=` starts with the executable, whose path may hold spaces: take everything up
+        // to the home. A match inside a later argument leaves a prefix that is no directory.
+        let line = line.trim_start();
+        let Some(at) = line.find("/.codex/packages/") else {
             continue;
         };
-        let home = PathBuf::from(&exe[..at + "/.codex".len()]);
+        let home = PathBuf::from(&line[..at + "/.codex".len()]);
+        if !home.is_absolute() {
+            continue;
+        }
         if home.join("sessions").is_dir() && !out.contains(&home) {
             out.push(home);
         }
     }
     out
+}
+
+/// The nearest `<ancestor>/.codex` holding sessions, from `cwd` up: a tab can sit in a
+/// subdirectory of a worktree that has its own home.
+pub fn home_above(cwd: &str) -> Option<PathBuf> {
+    Path::new(cwd)
+        .ancestors()
+        .map(|a| a.join(".codex"))
+        .find(|h| h.join("sessions").is_dir())
 }
 
 /// User threads across several homes, deduplicated by thread id (the latest update wins), newest
@@ -453,28 +467,49 @@ pub struct Tracker {
     pub bindings: HashMap<String, Binding>,
     threads: Vec<CodexThread>,
     refreshed: Option<std::time::Instant>,
-    /// Tab cwds seen: each may hold its own `.codex` home even when no project tracks it.
-    cwds: Vec<String>,
+    /// The Codex homes read, rediscovered at most every 60 s (projects, worktrees, `ps`).
+    homes: Vec<PathBuf>,
+    homes_at: Option<std::time::Instant>,
+    /// Homes found above Codex tab cwds, kept even when no project tracks them.
+    tab_homes: Vec<PathBuf>,
     /// Threads were set by a test: never re-read the disk.
     pinned: bool,
 }
 
 impl Tracker {
-    /// The thread index, refreshed at most every 10 s.
+    /// The thread index, refreshed at most every 10 s. The set of homes it reads is
+    /// rediscovered at most every 60 s, or at once when a tab shows a new one.
     pub fn threads(&mut self) -> &[CodexThread] {
-        if !self.pinned
-            && self
-                .refreshed
-                .map(|t| t.elapsed().as_secs() >= 10)
-                .unwrap_or(true)
-        {
-            let mut dirs = tracked_dirs();
-            dirs.extend(self.cwds.iter().cloned());
-            self.threads =
-                user_threads_in(&codex_homes(&dirs), Utc::now() - chrono::Duration::days(30));
+        let due = |t: Option<std::time::Instant>, secs| {
+            t.map(|t| t.elapsed().as_secs() >= secs).unwrap_or(true)
+        };
+        if !self.pinned && due(self.refreshed, 10) {
+            if due(self.homes_at, 60) {
+                self.tab_homes.retain(|h| h.join("sessions").is_dir());
+                self.homes = codex_homes(&tracked_dirs());
+                for h in &self.tab_homes {
+                    if !self.homes.contains(h) {
+                        self.homes.push(h.clone());
+                    }
+                }
+                self.homes_at = Some(std::time::Instant::now());
+            }
+            self.threads = user_threads_in(&self.homes, Utc::now() - chrono::Duration::days(30));
             self.refreshed = Some(std::time::Instant::now());
         }
         &self.threads
+    }
+
+    /// Note the Codex home above a tab's cwd; a home not read yet forces a refresh.
+    fn see_cwd(&mut self, cwd: &str) {
+        let Some(h) = home_above(cwd) else {
+            return;
+        };
+        if !self.homes.contains(&h) && !self.tab_homes.contains(&h) {
+            self.tab_homes.push(h);
+            self.homes_at = None;
+            self.refreshed = None;
+        }
     }
 
     #[cfg(test)]
@@ -493,12 +528,7 @@ impl Tracker {
         proc_started: Option<DateTime<Utc>>,
         working: bool,
     ) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
-        if !self.cwds.iter().any(|c| c == cwd) {
-            self.cwds.push(cwd.to_string());
-            if Path::new(cwd).join(".codex/sessions").is_dir() {
-                self.refreshed = None; // a home the index has not read yet
-            }
-        }
+        self.see_cwd(cwd);
         let taken: Vec<String> = self
             .bindings
             .iter()
@@ -622,15 +652,28 @@ mod tests {
             wt.to_string_lossy().into_owned(),
             bare.to_string_lossy().into_owned(),
         ];
+        let spaced = d.path().join("My Drive/wt");
+        std::fs::create_dir_all(spaced.join(".codex/sessions")).unwrap();
         let ps = format!(
-            "{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server --listen unix://\n{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server daemon pid-update-loop\n/usr/bin/zsh -l\n/gone/.codex/packages/x/bin/codex app-server\n",
-            r = running.display()
+            "  {s}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server\nclaude --add-dir {r}/.codex/packages/x\n{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server --listen unix://\n{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server daemon pid-update-loop\n/usr/bin/zsh -l\n/gone/.codex/packages/x/bin/codex app-server\n",
+            r = running.display(),
+            s = spaced.display()
         );
         let homes = homes_from(default.clone(), &dirs, homes_in_commands(&ps));
         assert_eq!(
             homes,
-            vec![default, wt.join(".codex"), running.join(".codex")]
+            vec![
+                default,
+                wt.join(".codex"),
+                spaced.join(".codex"),
+                running.join(".codex")
+            ]
         );
+        // A tab in a subdirectory of an untracked worktree finds the worktree's home.
+        let sub = wt.join("crates/x");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(home_above(&sub.to_string_lossy()), Some(wt.join(".codex")));
+        assert_eq!(home_above(&bare.to_string_lossy()), None);
     }
 
     #[test]
@@ -687,10 +730,24 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (a, b) = (d.path().join("a/.codex"), d.path().join("b/.codex"));
         let meta = serde_json::json!({"id": "t1", "cwd": "/w"});
-        write_rollout(&a, "t1", meta.clone());
-        write_rollout(&b, "t1", meta);
-        let ts = user_threads_in(&[a, b], Utc::now() - chrono::Duration::days(1));
-        assert_eq!(ts.len(), 1);
+        let older = write_rollout(&a, "t1", meta.clone());
+        let newer = write_rollout(&b, "t1", meta);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let since = Utc::now() - chrono::Duration::days(1);
+        for homes in [[a.clone(), b.clone()], [b, a]] {
+            let ts = user_threads_in(&homes, since);
+            assert_eq!(ts.len(), 1);
+            assert_eq!(
+                ts[0].rollout_path,
+                newer.to_string_lossy(),
+                "the latest update wins"
+            );
+        }
     }
 
     fn thread(id: &str, cwd: &str, created_min_ago: i64, updated_min_ago: i64) -> CodexThread {

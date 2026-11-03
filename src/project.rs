@@ -1031,9 +1031,9 @@ mod tests {
             },
         );
         let cutoff = now - chrono::Duration::days(1);
-        let homes = crate::codex::codex_homes(&p.paths());
-        assert!(homes.contains(&wt.join(".codex")), "{homes:?}");
-        let ts = codex_transcripts(&p, &[default, wt.join(".codex")], cutoff);
+        let homes = crate::codex::homes_from(default, &p.paths(), vec![]);
+        assert_eq!(homes[1..], [wt.join(".codex")], "{homes:?}");
+        let ts = codex_transcripts(&p, &homes, cutoff);
         assert_eq!(ts.len(), 1, "{ts:?}");
         assert_eq!(ts[0].session_id, id);
         assert_eq!(ts[0].path, rollout.to_string_lossy());
