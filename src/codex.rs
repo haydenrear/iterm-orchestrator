@@ -45,6 +45,92 @@ pub fn codex_home() -> PathBuf {
         .unwrap_or_else(|_| dirs::home_dir().unwrap_or_default().join(".codex"))
 }
 
+/// Every Codex home worth reading: the default one first, then `<dir>/.codex` for each of `dirs`
+/// that holds sessions (an agent started with `skill-manager exec --home <worktree>/.skill-manager`
+/// runs with `CODEX_HOME=<worktree>/.codex`), then the home of each running Codex process.
+pub fn codex_homes(dirs: &[String]) -> Vec<PathBuf> {
+    homes_from(codex_home(), dirs, running_homes())
+}
+
+/// Tracked project roots and worktrees.
+pub fn tracked_dirs() -> Vec<String> {
+    crate::project::Projects::load(&crate::config::Config::projects_dir())
+        .map(|b| b.map.values().flat_map(|p| p.paths()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn homes_from(default: PathBuf, dirs: &[String], running: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = vec![default];
+    let local = dirs
+        .iter()
+        .map(|d| Path::new(d).join(".codex"))
+        .filter(|h| h.join("sessions").is_dir());
+    for h in local.chain(running) {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Homes of running Codex processes, from their executables
+/// (`<home>/packages/app-server-daemon/.../bin/codex app-server`). One `ps`, no environment reads.
+fn running_homes() -> Vec<PathBuf> {
+    std::process::Command::new("ps")
+        .args(["-axo", "command="])
+        .output()
+        .map(|o| homes_in_commands(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn homes_in_commands(ps: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in ps.lines() {
+        // `command=` starts with the executable, whose path may hold spaces: take everything up
+        // to the home. A match inside a later argument leaves a prefix that is no directory.
+        let line = line.trim_start();
+        let Some(at) = line.find("/.codex/packages/") else {
+            continue;
+        };
+        let home = PathBuf::from(&line[..at + "/.codex".len()]);
+        if !home.is_absolute() {
+            continue;
+        }
+        if home.join("sessions").is_dir() && !out.contains(&home) {
+            out.push(home);
+        }
+    }
+    out
+}
+
+/// The nearest `<ancestor>/.codex` holding sessions, from `cwd` up: a tab can sit in a
+/// subdirectory of a worktree that has its own home.
+pub fn home_above(cwd: &str) -> Option<PathBuf> {
+    Path::new(cwd)
+        .ancestors()
+        .map(|a| a.join(".codex"))
+        .find(|h| h.join("sessions").is_dir())
+}
+
+/// User threads across several homes, deduplicated by thread id (the latest update wins), newest
+/// first.
+pub fn user_threads_in(homes: &[PathBuf], since: DateTime<Utc>) -> Vec<CodexThread> {
+    let mut by_id: HashMap<String, CodexThread> = HashMap::new();
+    for h in homes {
+        for t in user_threads(h, since) {
+            match by_id.get(&t.id) {
+                Some(have) if have.updated >= t.updated => {}
+                _ => {
+                    by_id.insert(t.id.clone(), t);
+                }
+            }
+        }
+    }
+    let mut out: Vec<CodexThread> = by_id.into_values().collect();
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out
+}
+
 /// The newest `state_<n>.sqlite` in the Codex home.
 pub fn state_db(home: &Path) -> Option<PathBuf> {
     let mut best: Option<(u32, PathBuf)> = None;
@@ -204,6 +290,14 @@ fn thread_from_meta(path: &Path, updated: DateTime<Utc>) -> Option<CodexThread> 
         .and_then(|x| x.as_str())
         .map(|s| s != "user")
         .unwrap_or(false)
+    {
+        return None;
+    }
+    // A spawned sub-agent names its parent (#19): it is never the tab's thread.
+    if p.get("parent_thread_id")
+        .map(|x| !x.is_null())
+        .unwrap_or(false)
+        || p.pointer("/source/subagent").is_some()
     {
         return None;
     }
@@ -373,26 +467,56 @@ pub struct Tracker {
     pub bindings: HashMap<String, Binding>,
     threads: Vec<CodexThread>,
     refreshed: Option<std::time::Instant>,
+    /// The Codex homes read, rediscovered at most every 60 s (projects, worktrees, `ps`).
+    homes: Vec<PathBuf>,
+    homes_at: Option<std::time::Instant>,
+    /// Homes found above Codex tab cwds, kept even when no project tracks them.
+    tab_homes: Vec<PathBuf>,
+    /// Threads were set by a test: never re-read the disk.
+    pinned: bool,
 }
 
 impl Tracker {
-    /// The thread index, refreshed at most every 10 s.
+    /// The thread index, refreshed at most every 10 s. The set of homes it reads is
+    /// rediscovered at most every 60 s, or at once when a tab shows a new one.
     pub fn threads(&mut self) -> &[CodexThread] {
-        if self
-            .refreshed
-            .map(|t| t.elapsed().as_secs() >= 10)
-            .unwrap_or(true)
-        {
-            self.threads = user_threads(&codex_home(), Utc::now() - chrono::Duration::days(30));
+        let due = |t: Option<std::time::Instant>, secs| {
+            t.map(|t| t.elapsed().as_secs() >= secs).unwrap_or(true)
+        };
+        if !self.pinned && due(self.refreshed, 10) {
+            if due(self.homes_at, 60) {
+                self.tab_homes.retain(|h| h.join("sessions").is_dir());
+                self.homes = codex_homes(&tracked_dirs());
+                for h in &self.tab_homes {
+                    if !self.homes.contains(h) {
+                        self.homes.push(h.clone());
+                    }
+                }
+                self.homes_at = Some(std::time::Instant::now());
+            }
+            self.threads = user_threads_in(&self.homes, Utc::now() - chrono::Duration::days(30));
             self.refreshed = Some(std::time::Instant::now());
         }
         &self.threads
+    }
+
+    /// Note the Codex home above a tab's cwd; a home not read yet forces a refresh.
+    fn see_cwd(&mut self, cwd: &str) {
+        let Some(h) = home_above(cwd) else {
+            return;
+        };
+        if !self.homes.contains(&h) && !self.tab_homes.contains(&h) {
+            self.tab_homes.push(h);
+            self.homes_at = None;
+            self.refreshed = None;
+        }
     }
 
     #[cfg(test)]
     pub fn set_threads(&mut self, threads: Vec<CodexThread>) {
         self.threads = threads;
         self.refreshed = Some(std::time::Instant::now());
+        self.pinned = true;
     }
 
     /// Bind (or re-bind) a Codex tab and return the events since the last call. A new binding
@@ -404,6 +528,7 @@ impl Tracker {
         proc_started: Option<DateTime<Utc>>,
         working: bool,
     ) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
+        self.see_cwd(cwd);
         let taken: Vec<String> = self
             .bindings
             .iter()
@@ -500,6 +625,130 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rollout under `<home>/sessions/2026/11/01/` whose first line is `meta`.
+    pub(crate) fn write_rollout(home: &Path, id: &str, meta: serde_json::Value) -> PathBuf {
+        let d = home.join("sessions/2026/11/01");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(format!("rollout-2026-11-01T15-57-41-{id}.jsonl"));
+        let line = serde_json::json!({"type": "session_meta", "payload": meta});
+        std::fs::write(&p, format!("{line}\n{STARTED}\n")).unwrap();
+        p
+    }
+
+    #[test]
+    fn worktree_codex_homes_are_discovered_beside_the_default() {
+        let d = tempfile::tempdir().unwrap();
+        let default = d.path().join("home/.codex");
+        let wt = d.path().join("epic-10");
+        let bare = d.path().join("no-codex");
+        let running = d.path().join("other");
+        for p in [&default, &bare] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::create_dir_all(wt.join(".codex/sessions")).unwrap();
+        std::fs::create_dir_all(running.join(".codex/sessions")).unwrap();
+        let dirs = vec![
+            wt.to_string_lossy().into_owned(),
+            bare.to_string_lossy().into_owned(),
+        ];
+        let spaced = d.path().join("My Drive/wt");
+        std::fs::create_dir_all(spaced.join(".codex/sessions")).unwrap();
+        let ps = format!(
+            "  {s}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server\nclaude --add-dir {r}/.codex/packages/x\n{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server --listen unix://\n{r}/.codex/packages/app-server-daemon/releases/0.166.0/bin/codex app-server daemon pid-update-loop\n/usr/bin/zsh -l\n/gone/.codex/packages/x/bin/codex app-server\n",
+            r = running.display(),
+            s = spaced.display()
+        );
+        let homes = homes_from(default.clone(), &dirs, homes_in_commands(&ps));
+        assert_eq!(
+            homes,
+            vec![
+                default,
+                wt.join(".codex"),
+                spaced.join(".codex"),
+                running.join(".codex")
+            ]
+        );
+        // A tab in a subdirectory of an untracked worktree finds the worktree's home.
+        let sub = wt.join("crates/x");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(home_above(&sub.to_string_lossy()), Some(wt.join(".codex")));
+        assert_eq!(home_above(&bare.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn threads_in_a_worktree_home_skip_sub_agents_and_guardians() {
+        let d = tempfile::tempdir().unwrap();
+        let default = d.path().join("home/.codex");
+        std::fs::create_dir_all(&default).unwrap();
+        let wt = d.path().join("epic-10");
+        let cwd = wt.to_string_lossy().into_owned();
+        let home = wt.join(".codex");
+        let parent = "01a198e7-5a62-7c93-a8fd-aa3dc987af7c";
+        let user = serde_json::json!({"id": parent, "session_id": parent, "cwd": cwd,
+            "timestamp": "2026-11-01T20:57:41.269Z", "source": "cli", "thread_source": "user"});
+        let rollout = write_rollout(&home, parent, user);
+        // A spawned agent shares the parent's session_id in some versions; a guardian review.
+        write_rollout(
+            &home,
+            "01a19f2c-sub",
+            serde_json::json!({"id": "01a19f2c-sub",
+            "session_id": "01a19f2c-sub", "parent_thread_id": parent, "cwd": cwd,
+            "source": {"subagent": {"thread_spawn": {}}}}),
+        );
+        write_rollout(
+            &home,
+            "01a19f2c-sub2",
+            serde_json::json!({"id": "01a19f2c-sub2",
+            "session_id": parent, "cwd": cwd}),
+        );
+        write_rollout(
+            &home,
+            "01a19f4d-guard",
+            serde_json::json!({"id": "01a19f4d-guard",
+            "session_id": "01a19f4d-guard", "cwd": cwd, "thread_source": "guardian_review"}),
+        );
+        let since = Utc::now() - chrono::Duration::days(1);
+        assert!(user_threads_in(std::slice::from_ref(&default), since).is_empty());
+        let ts = user_threads_in(
+            &homes_from(default, std::slice::from_ref(&cwd), vec![]),
+            since,
+        );
+        let ids: Vec<&str> = ts.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec![parent]);
+        assert_eq!(ts[0].rollout_path, rollout.to_string_lossy());
+        // ...and the tab in that worktree binds to it.
+        let mut tr = Tracker::default();
+        tr.set_threads(ts);
+        let (t, evs) = tr.sync("19BB11B7", &cwd, None, true).unwrap();
+        assert_eq!((t.id.as_str(), evs.is_none()), (parent, true));
+        assert_eq!(tr.pane_of(parent).as_deref(), Some("19BB11B7"));
+    }
+
+    #[test]
+    fn a_thread_seen_in_two_homes_is_listed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a/.codex"), d.path().join("b/.codex"));
+        let meta = serde_json::json!({"id": "t1", "cwd": "/w"});
+        let older = write_rollout(&a, "t1", meta.clone());
+        let newer = write_rollout(&b, "t1", meta);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let since = Utc::now() - chrono::Duration::days(1);
+        for homes in [[a.clone(), b.clone()], [b, a]] {
+            let ts = user_threads_in(&homes, since);
+            assert_eq!(ts.len(), 1);
+            assert_eq!(
+                ts[0].rollout_path,
+                newer.to_string_lossy(),
+                "the latest update wins"
+            );
+        }
+    }
 
     fn thread(id: &str, cwd: &str, created_min_ago: i64, updated_min_ago: i64) -> CodexThread {
         let now = Utc::now();
