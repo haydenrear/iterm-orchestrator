@@ -362,6 +362,21 @@ catch:
     could_not_have_caught: "FakeIterm has no TUI: it neither treats a burst as a paste nor clears the input line on Enter, so only the write sequence and the re-read decision are pinned, not Codex's real behaviour"
     skill_change: none
 
+  - id: ITO-HOST-CODEX-HOME
+    summary: "Codex agents launched with `skill-manager exec --home <worktree>/.skill-manager -- codex` write rollouts under CODEX_HOME=<worktree>/.codex; the daemon read only ~/.codex, so project_transcripts missed them and their panes stayed unbound."
+    anchor: UNMODELED/transcript-index
+    channel: host-smoke
+    channel_note: "issue #22; effectful-learning Epic 10 thread 01a198e7, pane 19BB11B7, project_transcripts returned [] after 7 merged PRs"
+    area: "codex::Tracker::threads and project::project_transcripts read one Codex home (codex::codex_home)"
+    fixed_by: "src/codex.rs codex_homes: ~/.codex, then <dir>/.codex with sessions/ for each tracked root, worktree and Codex tab cwd, then the home of each running Codex process (from its executable path, one ps). user_threads_in merges them by session_meta.id. Rollout scans also skip parent_thread_id / source.subagent (#19). Used by the tracker, project_transcripts (and so search_project), agent read_dirs and doctor."
+    pinned_by:
+      - "codex::tests::worktree_codex_homes_are_discovered_beside_the_default"
+      - "codex::tests::threads_in_a_worktree_home_skip_sub_agents_and_guardians"
+      - "codex::tests::a_thread_seen_in_two_homes_is_listed_once"
+      - "project::tests::project_transcripts_include_a_worktree_codex_home"
+    could_not_have_caught: "the container graph seeds one Codex home and the fake agent never runs skill-manager exec, so no second home exists there"
+    skill_change: none
+
 reach:
   - invariant: Rundown.UserPanePreserved
     enforced_on:

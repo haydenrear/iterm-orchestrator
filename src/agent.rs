@@ -43,11 +43,11 @@ pub fn read_dirs() -> Vec<String> {
             .to_string_lossy()
             .into_owned(),
     );
-    v.push(
-        crate::codex::codex_home()
-            .join("sessions")
-            .to_string_lossy()
-            .into_owned(),
+    let dirs = v.clone();
+    v.extend(
+        crate::codex::codex_homes(&dirs)
+            .into_iter()
+            .map(|h| h.join("sessions").to_string_lossy().into_owned()),
     );
     v.retain(|d| std::path::Path::new(d).is_dir());
     v.sort();

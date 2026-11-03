@@ -894,6 +894,19 @@ async fn doctor(cfg: &Config) -> Result<()> {
             .unwrap_or_else(|| "not found (falls back to scanning rollouts)".into()),
         count("codex_bound")
     );
+    let homes = codex::codex_homes(&codex::tracked_dirs());
+    if homes.len() > 1 {
+        println!(
+            "{} {} more Codex home(s) read: {}",
+            ok(true),
+            homes.len() - 1,
+            homes[1..]
+                .iter()
+                .map(|h| h.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     let trusted = std::fs::read_to_string(dirs::home_dir().unwrap().join(".claude.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())

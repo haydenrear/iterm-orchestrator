@@ -630,9 +630,29 @@ pub fn project_transcripts(p: &ProjectRecord, since: Option<DateTime<Utc>>) -> V
             }
         }
     }
-    // Codex: its own thread index (titles, first messages, desktop/IDE threads included).
+    // Codex: its own thread index (titles, first messages, desktop/IDE threads included), in
+    // ~/.codex and in any `.codex` home of the project's roots and worktrees.
     let cutoff = since.unwrap_or_else(|| Utc::now() - chrono::Duration::days(60));
-    for t in crate::codex::user_threads(&crate::codex::codex_home(), cutoff) {
+    out.extend(codex_transcripts(
+        p,
+        &crate::codex::codex_homes(&p.paths()),
+        cutoff,
+    ));
+    if let Some(s) = since {
+        out.retain(|t| t.modified >= s);
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+/// The project's Codex threads found in `homes`.
+fn codex_transcripts(
+    p: &ProjectRecord,
+    homes: &[PathBuf],
+    cutoff: DateTime<Utc>,
+) -> Vec<TranscriptInfo> {
+    let mut out = Vec::new();
+    for t in crate::codex::user_threads_in(homes, cutoff) {
         if !p.contains(&t.cwd) {
             continue;
         }
@@ -653,10 +673,6 @@ pub fn project_transcripts(p: &ProjectRecord, since: Option<DateTime<Utc>>) -> V
             first_prompt: first.chars().take(200).collect(),
         });
     }
-    if let Some(s) = since {
-        out.retain(|t| t.modified >= s);
-    }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
     out
 }
 
@@ -970,6 +986,58 @@ mod tests {
         let hits = search_transcripts(&ts, "pr #12", 5);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "s1");
+    }
+
+    #[test]
+    fn project_transcripts_include_a_worktree_codex_home() {
+        let d = tempfile::tempdir().unwrap();
+        let default = d.path().join("home/.codex");
+        std::fs::create_dir_all(&default).unwrap();
+        let root = d.path().join("app");
+        let wt = d.path().join("app-epic-10");
+        let wt_s = wt.to_string_lossy().into_owned();
+        let id = "01a198e7-5a62-7c93-a8fd-aa3dc987af7c";
+        let rollout = wt.join(".codex/sessions/2026/11/01");
+        std::fs::create_dir_all(&rollout).unwrap();
+        let rollout = rollout.join(format!("rollout-2026-11-01T15-57-41-{id}.jsonl"));
+        let meta = serde_json::json!({"type": "session_meta", "payload": {"id": id,
+            "session_id": id, "cwd": wt_s, "thread_source": "user"}});
+        let user = serde_json::json!({"type": "response_item", "payload": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": "dispatch wave 3"}]}});
+        std::fs::write(&rollout, format!("{meta}\n{user}\n")).unwrap();
+        let now = Utc::now();
+        let mut p = ProjectRecord {
+            key: "k".into(),
+            name: "app".into(),
+            github: None,
+            roots: vec![root.to_string_lossy().into_owned()],
+            worktrees: BTreeMap::new(),
+            registered: true,
+            first_seen: now,
+            last_seen: now,
+            self_improvement: Default::default(),
+            issues: vec![],
+            spawned: vec![],
+            agent_prs: vec![],
+            wiki_dir: String::new(),
+        };
+        p.worktrees.insert(
+            wt_s.clone(),
+            WorktreeRef {
+                branch: None,
+                main_root: root.to_string_lossy().into_owned(),
+                first_seen: now,
+                last_seen: now,
+            },
+        );
+        let cutoff = now - chrono::Duration::days(1);
+        let homes = crate::codex::codex_homes(&p.paths());
+        assert!(homes.contains(&wt.join(".codex")), "{homes:?}");
+        let ts = codex_transcripts(&p, &[default, wt.join(".codex")], cutoff);
+        assert_eq!(ts.len(), 1, "{ts:?}");
+        assert_eq!(ts[0].session_id, id);
+        assert_eq!(ts[0].path, rollout.to_string_lossy());
+        assert!(search_transcripts(&ts, "wave 3", 5).len() == 1);
     }
 
     #[test]
