@@ -102,6 +102,56 @@ pub fn find_agent(
     fallback
 }
 
+/// Read a hook payload from `input`, giving up after `budget`. Stops at the first complete JSON
+/// value, at EOF, or at the deadline, whichever comes first, and returns what it has. The read
+/// runs on its own thread, which is left blocked (and dies with the process) if the writer holds
+/// the pipe open: a Codex app-server can, and it kills hooks that outlive 2s (issue #20).
+pub fn read_payload<R: std::io::Read + Send + 'static>(
+    mut input: R,
+    budget: std::time::Duration,
+) -> String {
+    let deadline = std::time::Instant::now() + budget;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match input.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => {
+                buf.extend_from_slice(&chunk);
+                if let Some(end) = first_json_end(&buf) {
+                    buf.truncate(end);
+                    break;
+                }
+            }
+            // EOF (the reader hung up) or the deadline.
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// The end offset of the complete JSON value `buf` starts with, if it has one (more may follow).
+fn first_json_end(buf: &[u8]) -> Option<usize> {
+    let mut values = serde_json::Deserializer::from_slice(buf).into_iter::<serde_json::Value>();
+    match values.next() {
+        Some(Ok(_)) => Some(values.byte_offset()),
+        _ => None,
+    }
+}
+
 /// The process table, from one `ps` (a hook runs on every tool call; one spawn, not one per
 /// ancestor).
 pub fn ps_table() -> std::collections::HashMap<u32, ProcInfo> {
@@ -358,6 +408,56 @@ pub fn transcript_contains(path: &str, markers: &[String], max_bytes: u64) -> bo
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Yields `data` once, then blocks forever: a writer that holds the pipe open.
+    struct HeldOpen(Option<Vec<u8>>);
+    impl std::io::Read for HeldOpen {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(d) => {
+                    buf[..d.len()].copy_from_slice(&d);
+                    Ok(d.len())
+                }
+                None => loop {
+                    std::thread::park();
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn payload_read_stops_at_the_first_json_value_while_stdin_stays_open() {
+        let t = std::time::Instant::now();
+        let got = read_payload(
+            HeldOpen(Some(
+                b"{\"hook_event_name\":\"PostToolUse\"}\n{\"x\":1}".to_vec(),
+            )),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(got, r#"{"hook_event_name":"PostToolUse"}"#);
+    }
+
+    #[test]
+    fn payload_read_gives_up_at_the_deadline_on_a_partial_value() {
+        let t = std::time::Instant::now();
+        let got = read_payload(
+            HeldOpen(Some(b"{\"hook_event".to_vec())),
+            std::time::Duration::from_millis(150),
+        );
+        let took = t.elapsed();
+        assert!(
+            took >= std::time::Duration::from_millis(150)
+                && took < std::time::Duration::from_secs(1)
+        );
+        assert_eq!(got, r#"{"hook_event"#);
+    }
+
+    #[test]
+    fn payload_read_returns_everything_at_eof() {
+        let got = read_payload(&b"not json"[..], std::time::Duration::from_secs(5));
+        assert_eq!(got, "not json");
+    }
 
     #[test]
     fn normalizes_pane_ids() {

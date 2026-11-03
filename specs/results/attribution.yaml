@@ -376,6 +376,21 @@ catch:
       - "project::tests::project_transcripts_include_a_worktree_codex_home"
       - "manual scratch daemon (fake iTerm, real epic-10 home), recorded in specs/handoffs/codex-home-discovery.md"
     could_not_have_caught: "the container graph seeds one Codex home and the fake agent never runs skill-manager exec, so no second home exists there"
+
+  - id: ITO-HOST-HOOK-RELAY-BOUNDS
+    summary: "Codex printed `hook timed out after 2s` after nearly every tool call: the `iterm-orchestrator hook` relay read stdin to EOF with no bound, and Codex's long-lived app-server held hook stdin open, so the relay never exited and Codex killed the PostToolUse group at 2s. Separately, POST /hook awaited ingest, which waited on the registry write lock that poll_once held across iTerm inspect/contents for every pane (10s stalls seen)."
+    anchor: UNMODELED/hook-relay
+    anchor_note: "Internal models hook arrival as one atomic step (UserPrompt, AgentActivity) and has no HTTP reply or relay process; ingest is still one ordered step under the registry lock, so the model is unchanged"
+    channel: host-smoke
+    channel_note: "issue #20; owner spawned the relay from Python with stdin held open (still running at 4s, killed) and sampled relays under codex app-server living 1-2s; curl POST /hook/claude took 10.0s while GET /status took 20-90ms"
+    area: "src/main.rs hook_relay stdin read and 1.5s HTTP cap; src/server.rs hook awaited watcher.ingest; src/watcher.rs poll_once held registry.write() across iTerm I/O"
+    fixed_by: "hooks::read_payload stops at the first complete JSON value, EOF or 500ms on a reader thread; the relay's HTTP cap is 300ms. POST /hook queues the event (Watcher::ingest_later, one task, in order) and replies after it is ingested or after 100ms, whichever is first. poll_once runs inspect/contents for every pane before taking the registry."
+    pinned_by:
+      - "tests/hook_relay.rs relay_exits_fast_with_stdin_held_open_and_a_silent_daemon (spawns the binary, one JSON line, stdin held open, daemon never replies: exits 0 in <1s and the POST carried the payload)"
+      - "hooks::tests::payload_read_stops_at_the_first_json_value_while_stdin_stays_open"
+      - "hooks::tests::payload_read_gives_up_at_the_deadline_on_a_partial_value"
+      - "watcher::tests::queued_hooks_do_not_wait_on_the_poll_lock_and_are_ingested_in_order"
+    could_not_have_caught: "the container graph posts hooks with urllib (closes its request body) and never runs the relay under a caller that holds stdin; FakeIterm answers inspect/contents instantly, so the poll never holds the lock long"
     skill_change: none
 
 reach:

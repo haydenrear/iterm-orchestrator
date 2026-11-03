@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
@@ -96,7 +96,15 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     /// One lock per pane, held across a whole `write_submit` (text, pause, Enter, check, retry)
     /// so two writers can't interleave their keys into one prompt.
     write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Hook events waiting to be ingested, in arrival order, by one task started on first use.
+    hook_queue: Arc<std::sync::OnceLock<mpsc::Sender<Queued>>>,
 }
+
+/// A queued hook event and who to tell once it is ingested.
+type Queued = (AgentEvent, tokio::sync::oneshot::Sender<()>);
+
+/// Hook events the queue holds before it drops new ones (hooks are best-effort).
+const HOOK_QUEUE_DEPTH: usize = 1024;
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
     pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Result<Self> {
@@ -127,7 +135,31 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
             superseded: Arc::new(std::sync::Mutex::new(Vec::new())),
+            hook_queue: Arc::default(),
         }
+    }
+
+    /// Queue a hook event for ingestion and return at once. `POST /hook` must not wait on the
+    /// registry lock, which a poll holds while it updates every pane (issue #20). One task drains
+    /// the queue so events from one agent keep their order (SessionStart before UserPromptSubmit).
+    /// The receiver fires once this event is ingested (or dropped). Must run inside a Tokio runtime.
+    pub fn ingest_later(&self, ev: AgentEvent) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, ingested) = tokio::sync::oneshot::channel();
+        let tx = self.hook_queue.get_or_init(|| {
+            let (tx, mut rx) = mpsc::channel::<Queued>(HOOK_QUEUE_DEPTH);
+            let w = self.clone();
+            tokio::spawn(async move {
+                while let Some((ev, done)) = rx.recv().await {
+                    w.ingest(ev).await;
+                    let _ = done.send(());
+                }
+            });
+            tx
+        });
+        if let Err(e) = tx.try_send((ev, done)) {
+            tracing::warn!("hook queue full or closed, dropping event: {e}");
+        }
+        ingested
     }
 
     /// Link a session to the project its cwd belongs to. Git (and `gh`, once per new repository)
@@ -312,10 +344,18 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
     pub async fn poll_once(&self) -> Result<()> {
         let now = Utc::now();
         let sessions = self.iterm.list_sessions().await?;
+        // Ask iTerm and the OS about every pane before taking the registry: hooks and readers
+        // wait on that lock, and these calls are slow when iTerm or macOS is (issue #20).
+        let mut probed = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let info = self.iterm.inspect(&s).await;
+            let screen = self.iterm.contents(&s.id).await.unwrap_or_default();
+            probed.push((s, info, screen));
+        }
         let mut reg = self.registry.write().await;
 
         let live: std::collections::HashSet<String> =
-            sessions.iter().map(|s| s.id.clone()).collect();
+            probed.iter().map(|(s, _, _)| s.id.clone()).collect();
         let gone: Vec<String> = reg.keys().filter(|k| !live.contains(*k)).cloned().collect();
         for id in gone {
             if let Ok(mut c) = self.codex.lock() {
@@ -340,7 +380,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         }
 
         let mut codex_events: Vec<AgentEvent> = Vec::new();
-        for s in sessions {
+        for (s, info, screen) in probed {
             let is_new = !reg.contains_key(&s.id);
             let entry = reg
                 .entry(s.id.clone())
@@ -352,9 +392,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             entry.processing = s.processing;
             entry.at_prompt = s.at_prompt;
 
-            // Foreground process + cwd: cheap enough every poll for a handful of panes,
-            // but cwd from hooks wins when present.
-            let info = self.iterm.inspect(&s).await;
+            // Foreground process + cwd (probed above); cwd from hooks wins when present.
             entry.foreground = info.command.clone();
             if entry.cwd.is_none() || entry.last_hook_at.is_none() {
                 if let Some(c) = info.cwd {
@@ -371,7 +409,6 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 }
             }
 
-            let screen = self.iterm.contents(&s.id).await.unwrap_or_default();
             let fresh = entry.observe(screen, self.classifier.low_entropy_threshold, now);
             if !fresh.is_empty()
                 && self.classifier.is_completion(&fresh.join("\n"))
@@ -934,6 +971,43 @@ mod tests {
             synthetic: true,
             ..hook(Provider::Codex, pane, event, thread, None)
         }
+    }
+
+    /// `POST /hook` queues instead of waiting on the registry a poll holds; the queue still
+    /// ingests every event, in order, once the lock is free (issue #20).
+    #[tokio::test]
+    async fn queued_hooks_do_not_wait_on_the_poll_lock_and_are_ingested_in_order() {
+        let r = rig(&[("E1B1688D", "/dev/ttys005")]);
+        let w = &r.w;
+        let poll = w.registry.write().await;
+        let t = std::time::Instant::now();
+        let mut last = None;
+        for ev in ["SessionStart", "UserPromptSubmit", "PostToolUse"] {
+            last = Some(w.ingest_later(hook(
+                Provider::Claude,
+                "E1B1688D",
+                ev,
+                "queued",
+                tab_agent("ttys005"),
+            )));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(50));
+        let mut last = last.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut last)
+                .await
+                .is_err(),
+            "nothing is ingested while the poll holds the registry"
+        );
+        drop(poll);
+        tokio::time::timeout(std::time::Duration::from_secs(2), last)
+            .await
+            .expect("ingested after the poll")
+            .unwrap();
+        let rec = rec(w, "queued").await.expect("session recorded");
+        assert_eq!(rec.state, SessionState::Active);
+        assert_eq!(rec.user_prompts, 1);
+        assert!(w.registry.read().await["E1B1688D"].last_hook_at.is_some());
     }
 
     #[tokio::test]
