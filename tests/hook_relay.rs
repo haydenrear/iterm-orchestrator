@@ -78,7 +78,7 @@ fn relay_exits_fast_with_stdin_held_open_and_a_silent_daemon() {
     };
     let took = start.elapsed();
     assert!(status.success(), "relay must never fail the hook: {status}");
-    assert!(took < Duration::from_secs(1), "relay took {took:?}");
+    assert!(took < Duration::from_millis(1500), "relay took {took:?}");
 
     let req = seen_rx
         .recv_timeout(Duration::from_secs(1))

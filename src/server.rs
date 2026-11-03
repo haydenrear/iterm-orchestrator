@@ -219,6 +219,15 @@ async fn hook<I: Iterm + Clone + 'static>(
             agent: None,
         }
     };
+    if let serde_json::Value::String(text) = &env.payload {
+        // The relay sends what it read when it was not JSON: cut off at its stdin deadline, or
+        // not a hook payload at all.
+        tracing::warn!(
+            provider = %env.provider,
+            bytes = text.len(),
+            "hook payload is not JSON (relay stdin deadline?)"
+        );
+    }
     let ev = AgentEvent::from_envelope(&env, Utc::now());
     // Ingest in order behind the registry lock, off this request (issue #20). Wait briefly so a
     // caller usually reads its own hook back, but never for a poll: the relay gives up at 300ms.

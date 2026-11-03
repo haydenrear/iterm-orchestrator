@@ -103,9 +103,10 @@ pub fn find_agent(
 }
 
 /// Read a hook payload from `input`, giving up after `budget`. Stops at the first complete JSON
-/// value, at EOF, or at the deadline, whichever comes first, and returns what it has. The read
-/// runs on its own thread, which is left blocked (and dies with the process) if the writer holds
-/// the pipe open: a Codex app-server can, and it kills hooks that outlive 2s (issue #20).
+/// value, at EOF, or at the deadline, whichever comes first, and returns what it has (the daemon
+/// logs a payload that is not JSON). The read runs on its own thread, which is left blocked (and
+/// dies with the process) if the writer holds the pipe open: a Codex app-server can, and it kills
+/// hooks that outlive 2s (issue #20).
 pub fn read_payload<R: std::io::Read + Send + 'static>(
     mut input: R,
     budget: std::time::Duration,
@@ -131,6 +132,12 @@ pub fn read_payload<R: std::io::Read + Send + 'static>(
         match rx.recv_timeout(left) {
             Ok(chunk) => {
                 buf.extend_from_slice(&chunk);
+                // Hook payloads are objects: only a chunk with a closing bracket can finish one,
+                // so a large payload is parsed a few times, not once per chunk.
+                let may_close = chunk.iter().any(|b| matches!(b, b'}' | b']'));
+                if !may_close {
+                    continue;
+                }
                 if let Some(end) = first_json_end(&buf) {
                     buf.truncate(end);
                     break;
