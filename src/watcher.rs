@@ -178,9 +178,32 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         ingested
     }
 
+    /// Ingest `ev` after every hook already queued, and wait for it. Falls back to ingesting at
+    /// once if the queue is full, so the event is never dropped.
+    async fn ingest_in_order(&self, ev: AgentEvent) {
+        let tx = self.hook_queue.get().cloned();
+        match tx {
+            None => self.ingest(ev).await,
+            Some(tx) => {
+                let (done, ingested) = tokio::sync::oneshot::channel();
+                match tx.try_send((Some(ev), done)) {
+                    Ok(()) => {
+                        let _ = ingested.await;
+                    }
+                    Err(mpsc::error::TrySendError::Full((Some(ev), _)))
+                    | Err(mpsc::error::TrySendError::Closed((Some(ev), _))) => {
+                        self.ingest(ev).await
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
     /// Wait (up to `wait`) until every hook queued before this call has been ingested. The
     /// user-precedence guard calls it so a `UserPromptSubmit` that was posted first but is still
-    /// queued is seen before a write decides the user is quiet.
+    /// queued is seen before a write decides the user is quiet. Best-effort: with the queue full,
+    /// or a drain slower than `wait`, the guard reads the registry anyway (the pre-queue race).
     pub async fn hooks_settled(&self, wait: std::time::Duration) {
         let Some(tx) = self.hook_queue.get() else {
             return;
@@ -528,8 +551,10 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             }
         }
         drop(reg);
+        // Behind hooks already queued, so an older routed PostToolUse can't land after a newer
+        // synthetic Stop and revive the session (review of PR #24).
         for ev in codex_events {
-            self.ingest(ev).await;
+            self.ingest_in_order(ev).await;
         }
         let gone: Vec<String> = self
             .superseded
@@ -1135,6 +1160,50 @@ mod tests {
         drop(poll);
         assert!(!guard.await.unwrap(), "the queued prompt refuses the write");
         prompt.await.unwrap();
+    }
+
+    /// Synthetic Codex events from a poll go behind hooks already queued: a routed PostToolUse
+    /// posted first is ingested before the poll's synthetic Stop (review of PR #24).
+    #[tokio::test]
+    async fn synthetic_codex_events_do_not_overtake_queued_hooks() {
+        let r = rig(&[("P2", "/dev/ttys009")]);
+        let w = r.w.clone();
+        bind_codex(&w, "P2", "codex-t");
+        let poll = w.registry.write().await;
+        // Another hook at the head of the queue, so the routed one waits in the queue, not on the lock.
+        let _head = w.ingest_later(hook(
+            Provider::Claude,
+            "NOPE",
+            "Notification",
+            "other",
+            None,
+        ));
+        let posted = w.ingest_later(hook(
+            Provider::Codex,
+            "ELSEWHERE",
+            "PostToolUse",
+            "codex-t",
+            None,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let synthetic_stop = tokio::spawn({
+            let w = w.clone();
+            async move { w.ingest_in_order(synthetic("P2", "Stop", "codex-t")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(poll);
+        synthetic_stop.await.unwrap();
+        posted.await.unwrap();
+        let kinds: Vec<String> = w
+            .store
+            .recent_events(10)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|e| e.kind)
+            .filter(|k| k.starts_with("hook:"))
+            .collect();
+        assert_eq!(kinds, ["hook:PostToolUse", "hook:Stop"]);
     }
 
     #[tokio::test]

@@ -392,6 +392,9 @@ catch:
       - "watcher::tests::queued_hooks_do_not_wait_on_the_poll_lock_and_are_ingested_in_order"
       - "watcher::tests::a_prompt_after_the_screen_read_wins_over_its_completion_text (PR #24 review: probe/apply split; mutation removing the guard is caught)"
       - "watcher::tests::the_write_guard_sees_a_prompt_still_queued_behind_another_hook (PR #24 review: writable() waits on a queue barrier; mutation removing it is caught)"
+      - "hooks::tests::a_large_chunked_payload_is_read_whole_and_fast (second review: per-chunk re-parse took 10s on 4 MB in a debug build; JsonEnd scans linearly)"
+      - "hooks::tests::the_scan_finds_the_end_of_the_first_value_across_chunks"
+      - "watcher::tests::synthetic_codex_events_do_not_overtake_queued_hooks (second review: poll's synthetic Codex events go through the hook queue; mutation restoring direct ingest is caught)"
     could_not_have_caught: "the container graph posts hooks with urllib (closes its request body) and never runs the relay under a caller that holds stdin; FakeIterm answers inspect/contents instantly, so the poll never holds the lock long"
     skill_change: none
 

@@ -36,8 +36,22 @@ owner's review on 431ad84 is addressed in the follow-up commit (see "Review of 4
 4. The timing test bound is now 1.5s.
 - Nit: a comment now notes the drain task lives for the whole process.
 
+## Second review (independent agent, on eccb83e), resolution
+Verdict: merge after one fix. All three findings were taken.
+1. **`read_payload` was still quadratic, and the deadline was not checked while parsing.** A
+   4 MB payload took 2.25s in a release build, past Codex's budget. The relay now uses
+   `JsonEnd`, a byte scanner that tracks bracket depth and string/escape state, so each byte is
+   looked at once. The deadline is checked before each chunk. Pinned by
+   `a_large_chunked_payload_is_read_whole_and_fast` (4 MB in 16 KB writes; the old code took 10s
+   in a debug build).
+2. **Synthetic Codex events from a poll could overtake queued real hooks.** They now go through
+   the hook queue (`ingest_in_order`; it ingests directly if the queue is full). Pinned by
+   `synthetic_codex_events_do_not_overtake_queued_hooks`. The first version of that test did not
+   fail with the old code; it needed a second hook at the head of the queue.
+3. **The barrier is best-effort.** Documented on `hooks_settled`.
+
 ## Evidence
-- `cargo test`: 87 unit tests and 2 integration tests pass. `cargo clippy --all-targets` is clean.
+- `cargo test`: 90 unit tests and 2 integration tests pass. `cargo clippy --all-targets` is clean.
 - `tests/hook_relay.rs`: spawns the binary, writes one JSON line, holds stdin open, against a
   daemon that never replies. The relay exits 0 in about 0.6s (debug build), and the POST carried
   the payload.
