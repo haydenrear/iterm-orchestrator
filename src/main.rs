@@ -284,11 +284,15 @@ async fn main() -> Result<()> {
     }
 }
 
+/// How long the relay waits for its stdin payload. Codex runs hooks from a long-lived app-server
+/// that can hold stdin open, and kills the whole hook group at 2s (issue #20).
+const HOOK_STDIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+/// Cap on the POST to the daemon. The event is best-effort; the agent must not wait on it.
+const HOOK_HTTP_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// `iterm-orchestrator hook <provider>`: stdin payload -> daemon. Exit 0 whatever happens; agents must not block.
 async fn hook_relay(provider: &str) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut payload = String::new();
-    let _ = tokio::io::stdin().read_to_string(&mut payload).await;
+    let payload = hooks::read_payload(std::io::stdin(), HOOK_STDIN_BUDGET);
     if payload.trim().is_empty() {
         return Ok(());
     }
@@ -305,9 +309,9 @@ async fn hook_relay(provider: &str) -> Result<()> {
             a
         });
     let body = serde_json::json!({ "provider": provider, "pane": pane, "agent": agent, "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::String(payload)) });
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build()?;
+    let Ok(http) = reqwest::Client::builder().timeout(HOOK_HTTP_BUDGET).build() else {
+        return Ok(());
+    };
     let _ = http
         .post(format!("{}/hook/{provider}", cfg.base_url()))
         .header("x-iterm-orchestrator-token", &cfg.server.token)

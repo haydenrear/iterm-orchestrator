@@ -5,7 +5,7 @@ use anyhow::Result;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
@@ -96,7 +96,27 @@ pub struct Watcher<I: Iterm + Clone + 'static> {
     /// One lock per pane, held across a whole `write_submit` (text, pause, Enter, check, retry)
     /// so two writers can't interleave their keys into one prompt.
     write_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Hook events waiting to be ingested, in arrival order, by one task started on first use.
+    hook_queue: Arc<std::sync::OnceLock<mpsc::Sender<Queued>>>,
 }
+
+/// One pane as a poll read it, before the registry is taken.
+struct Probed {
+    session: crate::iterm::Session,
+    info: crate::iterm::TtyInfo,
+    screen: String,
+    /// When the screen was read; a hook at or after this is newer than `screen`.
+    at: chrono::DateTime<Utc>,
+}
+
+/// A queued hook event (or `None`, a barrier) and who to tell once it is through.
+type Queued = (Option<AgentEvent>, tokio::sync::oneshot::Sender<()>);
+
+/// How long the user-precedence guard waits for queued hooks before it reads the registry.
+const HOOK_SETTLE_FOR_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Hook events the queue holds before it drops new ones (hooks are best-effort).
+const HOOK_QUEUE_DEPTH: usize = 1024;
 
 impl<I: Iterm + Clone + 'static> Watcher<I> {
     pub fn new(cfg: Arc<Config>, iterm: I, store: Store) -> Result<Self> {
@@ -127,6 +147,70 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             codex: Arc::new(std::sync::Mutex::new(crate::codex::Tracker::default())),
             superseded: Arc::new(std::sync::Mutex::new(Vec::new())),
+            hook_queue: Arc::default(),
+        }
+    }
+
+    /// Queue a hook event for ingestion and return at once. `POST /hook` must not wait on the
+    /// registry lock, which a poll holds while it updates every pane (issue #20). One task drains
+    /// the queue so events from one agent keep their order (SessionStart before UserPromptSubmit).
+    /// The receiver fires once this event is ingested (or dropped). Must run inside a Tokio runtime.
+    pub fn ingest_later(&self, ev: AgentEvent) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, ingested) = tokio::sync::oneshot::channel();
+        // The drain task holds a clone of this watcher, and with it the sender, so it runs for
+        // the life of the process (one idle task per test rig).
+        let tx = self.hook_queue.get_or_init(|| {
+            let (tx, mut rx) = mpsc::channel::<Queued>(HOOK_QUEUE_DEPTH);
+            let w = self.clone();
+            tokio::spawn(async move {
+                while let Some((ev, done)) = rx.recv().await {
+                    if let Some(ev) = ev {
+                        w.ingest(ev).await;
+                    }
+                    let _ = done.send(());
+                }
+            });
+            tx
+        });
+        if let Err(e) = tx.try_send((Some(ev), done)) {
+            tracing::warn!("hook queue full or closed, dropping event: {e}");
+        }
+        ingested
+    }
+
+    /// Ingest `ev` after every hook already queued, and wait for it. Falls back to ingesting at
+    /// once if the queue is full, so the event is never dropped.
+    async fn ingest_in_order(&self, ev: AgentEvent) {
+        let tx = self.hook_queue.get().cloned();
+        match tx {
+            None => self.ingest(ev).await,
+            Some(tx) => {
+                let (done, ingested) = tokio::sync::oneshot::channel();
+                match tx.try_send((Some(ev), done)) {
+                    Ok(()) => {
+                        let _ = ingested.await;
+                    }
+                    Err(mpsc::error::TrySendError::Full((Some(ev), _)))
+                    | Err(mpsc::error::TrySendError::Closed((Some(ev), _))) => {
+                        self.ingest(ev).await
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Wait (up to `wait`) until every hook queued before this call has been ingested. The
+    /// user-precedence guard calls it so a `UserPromptSubmit` that was posted first but is still
+    /// queued is seen before a write decides the user is quiet. Best-effort: with the queue full,
+    /// or a drain slower than `wait`, the guard reads the registry anyway (the pre-queue race).
+    pub async fn hooks_settled(&self, wait: std::time::Duration) {
+        let Some(tx) = self.hook_queue.get() else {
+            return;
+        };
+        let (done, settled) = tokio::sync::oneshot::channel();
+        if tx.try_send((None, done)).is_ok() {
+            let _ = tokio::time::timeout(wait, settled).await;
         }
     }
 
@@ -310,12 +394,38 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 
     /// One poll: list sessions, read screens, classify, diff against the registry.
     pub async fn poll_once(&self) -> Result<()> {
-        let now = Utc::now();
+        let probed = self.probe().await?;
+        self.apply_poll(probed).await;
+        Ok(())
+    }
+
+    /// Ask iTerm and the OS about every pane without holding the registry: hooks and readers
+    /// wait on that lock, and these calls are slow when iTerm or macOS is (issue #20).
+    async fn probe(&self) -> Result<Vec<Probed>> {
         let sessions = self.iterm.list_sessions().await?;
+        let mut probed = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let info = self.iterm.inspect(&session).await;
+            let at = Utc::now();
+            let screen = self.iterm.contents(&session.id).await.unwrap_or_default();
+            probed.push(Probed {
+                session,
+                info,
+                screen,
+                at,
+            });
+        }
+        Ok(probed)
+    }
+
+    /// Apply a probe to the registry. A hook ingested after a pane was read is newer than its
+    /// screen: the read happened first, so it must not undo the hook (issue #20 review).
+    async fn apply_poll(&self, probed: Vec<Probed>) {
+        let now = Utc::now();
         let mut reg = self.registry.write().await;
 
         let live: std::collections::HashSet<String> =
-            sessions.iter().map(|s| s.id.clone()).collect();
+            probed.iter().map(|p| p.session.id.clone()).collect();
         let gone: Vec<String> = reg.keys().filter(|k| !live.contains(*k)).cloned().collect();
         for id in gone {
             if let Ok(mut c) = self.codex.lock() {
@@ -340,7 +450,13 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         }
 
         let mut codex_events: Vec<AgentEvent> = Vec::new();
-        for s in sessions {
+        for Probed {
+            session: s,
+            info,
+            screen,
+            at: read_at,
+        } in probed
+        {
             let is_new = !reg.contains_key(&s.id);
             let entry = reg
                 .entry(s.id.clone())
@@ -352,9 +468,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             entry.processing = s.processing;
             entry.at_prompt = s.at_prompt;
 
-            // Foreground process + cwd: cheap enough every poll for a handful of panes,
-            // but cwd from hooks wins when present.
-            let info = self.iterm.inspect(&s).await;
+            // Foreground process + cwd (probed above); cwd from hooks wins when present.
             entry.foreground = info.command.clone();
             if entry.cwd.is_none() || entry.last_hook_at.is_none() {
                 if let Some(c) = info.cwd {
@@ -371,9 +485,13 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 }
             }
 
-            let screen = self.iterm.contents(&s.id).await.unwrap_or_default();
+            // A prompt since this screen was read started a new turn (and cleared `completed_at`):
+            // completion text on the older screen belongs to the turn before it. Other hooks
+            // don't conflict with a completion, so they don't suppress it.
+            let prompt_since_read = entry.last_user_input.is_some_and(|u| u >= read_at);
             let fresh = entry.observe(screen, self.classifier.low_entropy_threshold, now);
             if !fresh.is_empty()
+                && !prompt_since_read
                 && self.classifier.is_completion(&fresh.join("\n"))
                 && entry.completed_at.is_none()
             {
@@ -433,8 +551,10 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
             }
         }
         drop(reg);
+        // Behind hooks already queued, so an older routed PostToolUse can't land after a newer
+        // synthetic Stop and revive the session (review of PR #24).
         for ev in codex_events {
-            self.ingest(ev).await;
+            self.ingest_in_order(ev).await;
         }
         let gone: Vec<String> = self
             .superseded
@@ -446,7 +566,6 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                 .await;
         }
         self.sweep_missing().await;
-        Ok(())
     }
 
     /// Codex tabs have no trusted hooks by default: bind the tab to the thread Codex recorded and
@@ -677,6 +796,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
     /// Whether the "user takes precedence" rule lets us type into a pane now: the agent is idle
     /// and the user has not touched it recently.
     async fn writable(&self, pane_id: &str) -> Result<bool> {
+        self.hooks_settled(HOOK_SETTLE_FOR_WRITE).await;
         let reg = self.registry.read().await;
         let Some(p) = reg.get(pane_id) else {
             anyhow::bail!("unknown pane {pane_id}")
@@ -934,6 +1054,156 @@ mod tests {
             synthetic: true,
             ..hook(Provider::Codex, pane, event, thread, None)
         }
+    }
+
+    /// `POST /hook` queues instead of waiting on the registry a poll holds; the queue still
+    /// ingests every event, in order, once the lock is free (issue #20).
+    #[tokio::test]
+    async fn queued_hooks_do_not_wait_on_the_poll_lock_and_are_ingested_in_order() {
+        let r = rig(&[("E1B1688D", "/dev/ttys005")]);
+        let w = &r.w;
+        let poll = w.registry.write().await;
+        let t = std::time::Instant::now();
+        let mut last = None;
+        for ev in ["SessionStart", "UserPromptSubmit", "PostToolUse"] {
+            last = Some(w.ingest_later(hook(
+                Provider::Claude,
+                "E1B1688D",
+                ev,
+                "queued",
+                tab_agent("ttys005"),
+            )));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(50));
+        let mut last = last.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut last)
+                .await
+                .is_err(),
+            "nothing is ingested while the poll holds the registry"
+        );
+        drop(poll);
+        tokio::time::timeout(std::time::Duration::from_secs(2), last)
+            .await
+            .expect("ingested after the poll")
+            .unwrap();
+        let rec = rec(w, "queued").await.expect("session recorded");
+        assert_eq!(rec.state, SessionState::Active);
+        assert_eq!(rec.user_prompts, 1);
+        assert!(w.registry.read().await["E1B1688D"].last_hook_at.is_some());
+    }
+
+    /// A poll reads screens before it takes the registry. A prompt ingested between the read and
+    /// the apply is newer than the screen, so the previous turn's completion text on that screen
+    /// must not mark the new turn Completed (review of PR #24). Other hooks in between don't
+    /// cancel the completion.
+    #[tokio::test]
+    async fn a_prompt_after_the_screen_read_wins_over_its_completion_text() {
+        for (between, want) in [
+            (None, SessionState::Completed),
+            (Some("UserPromptSubmit"), SessionState::Active),
+            (Some("PostToolUse"), SessionState::Completed),
+        ] {
+            let r = write_rig(Provider::Claude, "done. Closes #20\n> ");
+            let w = &r.w;
+            w.ingest(hook(
+                Provider::Claude,
+                "P",
+                "SessionStart",
+                "s",
+                tab_agent("ttys001"),
+            ))
+            .await;
+            let probed = w.probe().await.unwrap();
+            if let Some(ev) = between {
+                w.ingest(hook(Provider::Claude, "P", ev, "s", tab_agent("ttys001")))
+                    .await;
+            }
+            w.apply_poll(probed).await;
+            let state = rec(w, "s").await.unwrap().state;
+            let completed = w.registry.read().await["P"].completed_at.is_some();
+            assert_eq!(state, want, "{between:?} between read and apply");
+            assert_eq!(completed, want == SessionState::Completed, "{between:?}");
+        }
+    }
+
+    /// The user-precedence guard waits for hooks already queued, not only the one at the head:
+    /// a `UserPromptSubmit` stuck behind another event must still refuse the write (review of
+    /// PR #24).
+    #[tokio::test]
+    async fn the_write_guard_sees_a_prompt_still_queued_behind_another_hook() {
+        let r = write_rig(Provider::Claude, "> ");
+        let w = r.w.clone();
+        assert!(w.writable("P").await.unwrap(), "idle and quiet: writable");
+        let poll = w.registry.write().await;
+        let _first = w.ingest_later(hook(
+            Provider::Claude,
+            "P",
+            "PostToolUse",
+            "s",
+            tab_agent("ttys001"),
+        ));
+        let prompt = w.ingest_later(hook(
+            Provider::Claude,
+            "P",
+            "UserPromptSubmit",
+            "s",
+            tab_agent("ttys001"),
+        ));
+        // Let the drain task queue on the lock with the first event.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let guard = tokio::spawn({
+            let w = w.clone();
+            async move { w.writable("P").await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(poll);
+        assert!(!guard.await.unwrap(), "the queued prompt refuses the write");
+        prompt.await.unwrap();
+    }
+
+    /// Synthetic Codex events from a poll go behind hooks already queued: a routed PostToolUse
+    /// posted first is ingested before the poll's synthetic Stop (review of PR #24).
+    #[tokio::test]
+    async fn synthetic_codex_events_do_not_overtake_queued_hooks() {
+        let r = rig(&[("P2", "/dev/ttys009")]);
+        let w = r.w.clone();
+        bind_codex(&w, "P2", "codex-t");
+        let poll = w.registry.write().await;
+        // Another hook at the head of the queue, so the routed one waits in the queue, not on the lock.
+        let _head = w.ingest_later(hook(
+            Provider::Claude,
+            "NOPE",
+            "Notification",
+            "other",
+            None,
+        ));
+        let posted = w.ingest_later(hook(
+            Provider::Codex,
+            "ELSEWHERE",
+            "PostToolUse",
+            "codex-t",
+            None,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let synthetic_stop = tokio::spawn({
+            let w = w.clone();
+            async move { w.ingest_in_order(synthetic("P2", "Stop", "codex-t")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(poll);
+        synthetic_stop.await.unwrap();
+        posted.await.unwrap();
+        let kinds: Vec<String> = w
+            .store
+            .recent_events(10)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|e| e.kind)
+            .filter(|k| k.starts_with("hook:"))
+            .collect();
+        assert_eq!(kinds, ["hook:PostToolUse", "hook:Stop"]);
     }
 
     #[tokio::test]

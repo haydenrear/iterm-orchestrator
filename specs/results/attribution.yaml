@@ -376,6 +376,26 @@ catch:
       - "project::tests::project_transcripts_include_a_worktree_codex_home"
       - "manual scratch daemon (fake iTerm, real epic-10 home), recorded in specs/handoffs/codex-home-discovery.md"
     could_not_have_caught: "the container graph seeds one Codex home and the fake agent never runs skill-manager exec, so no second home exists there"
+
+  - id: ITO-HOST-HOOK-RELAY-BOUNDS
+    summary: "Codex printed `hook timed out after 2s` after nearly every tool call: the `iterm-orchestrator hook` relay read stdin to EOF with no bound, and Codex's long-lived app-server held hook stdin open, so the relay never exited and Codex killed the PostToolUse group at 2s. Separately, POST /hook awaited ingest, which waited on the registry write lock that poll_once held across iTerm inspect/contents for every pane (10s stalls seen)."
+    anchor: UNMODELED/hook-relay
+    anchor_note: "Internal models hook arrival as one atomic step (UserPrompt, AgentActivity) and has no HTTP reply or relay process; ingest is still one ordered step under the registry lock. Poll is no longer atomic: screens are read before the registry is taken, so a hook can land between a pane's read and its apply. The one conflict, a prompt after a read showing the previous turn's completion, is resolved in code (prompt wins); the model still treats Poll as atomic and is unchanged"
+    channel: host-smoke
+    channel_note: "issue #20; owner spawned the relay from Python with stdin held open (still running at 4s, killed) and sampled relays under codex app-server living 1-2s; curl POST /hook/claude took 10.0s while GET /status took 20-90ms"
+    area: "src/main.rs hook_relay stdin read and 1.5s HTTP cap; src/server.rs hook awaited watcher.ingest; src/watcher.rs poll_once held registry.write() across iTerm I/O"
+    fixed_by: "hooks::read_payload stops at the first complete JSON value, EOF or 500ms on a reader thread; the relay's HTTP cap is 300ms. POST /hook queues the event (Watcher::ingest_later, one task, in order) and replies after it is ingested or after 100ms, whichever is first; the user-precedence guard waits (up to 1s) for a barrier through that queue. poll_once probes inspect/contents for every pane before taking the registry and ignores screen completion text read before a newer prompt."
+    pinned_by:
+      - "tests/hook_relay.rs relay_exits_fast_with_stdin_held_open_and_a_silent_daemon (spawns the binary, one JSON line, stdin held open, daemon never replies: exits 0 in <1s and the POST carried the payload)"
+      - "hooks::tests::payload_read_stops_at_the_first_json_value_while_stdin_stays_open"
+      - "hooks::tests::payload_read_gives_up_at_the_deadline_on_a_partial_value"
+      - "watcher::tests::queued_hooks_do_not_wait_on_the_poll_lock_and_are_ingested_in_order"
+      - "watcher::tests::a_prompt_after_the_screen_read_wins_over_its_completion_text (PR #24 review: probe/apply split; mutation removing the guard is caught)"
+      - "watcher::tests::the_write_guard_sees_a_prompt_still_queued_behind_another_hook (PR #24 review: writable() waits on a queue barrier; mutation removing it is caught)"
+      - "hooks::tests::a_large_chunked_payload_is_read_whole_and_fast (second review: per-chunk re-parse took 10s on 4 MB in a debug build; JsonEnd scans linearly)"
+      - "hooks::tests::the_scan_finds_the_end_of_the_first_value_across_chunks"
+      - "watcher::tests::synthetic_codex_events_do_not_overtake_queued_hooks (second review: poll's synthetic Codex events go through the hook queue; mutation restoring direct ingest is caught)"
+    could_not_have_caught: "the container graph posts hooks with urllib (closes its request body) and never runs the relay under a caller that holds stdin; FakeIterm answers inspect/contents instantly, so the poll never holds the lock long"
     skill_change: none
 
 reach:

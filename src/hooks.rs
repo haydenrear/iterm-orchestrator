@@ -102,6 +102,111 @@ pub fn find_agent(
     fallback
 }
 
+/// Read a hook payload from `input`, giving up after `budget`. Stops at the first complete JSON
+/// value, at EOF, or at the deadline, whichever comes first, and returns what it has (the daemon
+/// logs a payload that is not JSON). The read runs on its own thread, which is left blocked (and
+/// dies with the process) if the writer holds the pipe open: a Codex app-server can, and it kills
+/// hooks that outlive 2s (issue #20).
+pub fn read_payload<R: std::io::Read + Send + 'static>(
+    mut input: R,
+    budget: std::time::Duration,
+) -> String {
+    let deadline = std::time::Instant::now() + budget;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match input.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let mut scan = JsonEnd::default();
+    // The deadline is checked before every chunk, not only while waiting: chunks already queued
+    // must not keep the loop going past it.
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(chunk) => {
+                let from = buf.len();
+                buf.extend_from_slice(&chunk);
+                if let Some(end) = scan.feed(&buf[from..], from) {
+                    buf.truncate(end);
+                    break;
+                }
+            }
+            // EOF (the reader hung up) or the deadline.
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Finds where the JSON object or array a stream starts with ends, one byte at a time, so a
+/// payload of n bytes costs O(n) however it is chunked. Hook payloads are objects. A stream that
+/// starts with anything else never ends here; it is read to EOF or the deadline.
+#[derive(Default)]
+struct JsonEnd {
+    depth: usize,
+    started: bool,
+    in_string: bool,
+    escaped: bool,
+    not_container: bool,
+}
+
+impl JsonEnd {
+    /// Scan `bytes`, which start at offset `at` in the stream. Returns the end offset (exclusive)
+    /// of the first complete value once its closing bracket is seen.
+    fn feed(&mut self, bytes: &[u8], at: usize) -> Option<usize> {
+        if self.not_container {
+            return None;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if !self.started {
+                match b {
+                    b' ' | b'\t' | b'\r' | b'\n' => continue,
+                    b'{' | b'[' => {
+                        self.started = true;
+                        self.depth = 1;
+                        continue;
+                    }
+                    _ => {
+                        self.not_container = true;
+                        return None;
+                    }
+                }
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return Some(at + i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 /// The process table, from one `ps` (a hook runs on every tool call; one spawn, not one per
 /// ancestor).
 pub fn ps_table() -> std::collections::HashMap<u32, ProcInfo> {
@@ -358,6 +463,105 @@ pub fn transcript_contains(path: &str, markers: &[String], max_bytes: u64) -> bo
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Yields `data` once, then blocks forever: a writer that holds the pipe open.
+    struct HeldOpen(Option<Vec<u8>>);
+    impl std::io::Read for HeldOpen {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(d) => {
+                    buf[..d.len()].copy_from_slice(&d);
+                    Ok(d.len())
+                }
+                None => loop {
+                    std::thread::park();
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn payload_read_stops_at_the_first_json_value_while_stdin_stays_open() {
+        let t = std::time::Instant::now();
+        let got = read_payload(
+            HeldOpen(Some(
+                b"{\"hook_event_name\":\"PostToolUse\"}\n{\"x\":1}".to_vec(),
+            )),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(got, r#"{"hook_event_name":"PostToolUse"}"#);
+    }
+
+    #[test]
+    fn payload_read_gives_up_at_the_deadline_on_a_partial_value() {
+        let t = std::time::Instant::now();
+        let got = read_payload(
+            HeldOpen(Some(b"{\"hook_event".to_vec())),
+            std::time::Duration::from_millis(150),
+        );
+        let took = t.elapsed();
+        assert!(
+            took >= std::time::Duration::from_millis(150)
+                && took < std::time::Duration::from_secs(1)
+        );
+        assert_eq!(got, r#"{"hook_event"#);
+    }
+
+    /// Yields `data` in `chunk`-sized reads, then blocks forever.
+    struct Chunked(Vec<u8>, usize);
+    impl std::io::Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                loop {
+                    std::thread::park();
+                }
+            }
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// A 4 MB payload in 16 KB writes, every one holding a `}`, with stdin held open. The old
+    /// re-parse per chunk took more than 2s for this (review of PR #24); a linear scan is quick.
+    #[test]
+    fn a_large_chunked_payload_is_read_whole_and_fast() {
+        let body = r#"{"a":{"b":1},"s":"}]\"{"}"#.repeat(4 << 20 >> 5);
+        let payload = format!(r#"{{"hook_event_name":"PostToolUse","tool_response":[{body}]}}"#)
+            .replace("}{", "},{");
+        let mut input = payload.clone().into_bytes();
+        input.extend_from_slice(b"\n{\"next\":1}");
+        let t = std::time::Instant::now();
+        let got = read_payload(Chunked(input, 16 << 10), std::time::Duration::from_secs(10));
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(got.len(), payload.len());
+        assert!(serde_json::from_str::<serde_json::Value>(&got).is_ok());
+    }
+
+    #[test]
+    fn the_scan_finds_the_end_of_the_first_value_across_chunks() {
+        let (a, b) = (br#"  {"a":"x}\"","b":["#, br#"1,{"c":2}]}  {"#);
+        let mut s = JsonEnd::default();
+        assert_eq!(s.feed(a, 0), None);
+        let end = s.feed(b, a.len()).unwrap();
+        let whole = [&a[..], &b[..]].concat();
+        assert_eq!(&whole[end..], b"  {");
+        assert!(serde_json::from_slice::<serde_json::Value>(&whole[..end]).is_ok());
+        let mut scalar = JsonEnd::default();
+        assert_eq!(scalar.feed(b"\"just a string\"", 0), None);
+    }
+
+    #[test]
+    fn payload_read_returns_everything_at_eof() {
+        let got = read_payload(&b"not json"[..], std::time::Duration::from_secs(5));
+        assert_eq!(got, "not json");
+    }
 
     #[test]
     fn normalizes_pane_ids() {

@@ -180,6 +180,9 @@ pub fn router<I: Iterm + Clone + 'static>(app: App<I>) -> Router {
         .with_state(app)
 }
 
+/// The longest `POST /hook` waits for its event to be ingested before replying anyway.
+const HOOK_REPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 async fn hook<I: Iterm + Clone + 'static>(
     State(app): State<App<I>>,
     Path(provider): Path<String>,
@@ -216,8 +219,20 @@ async fn hook<I: Iterm + Clone + 'static>(
             agent: None,
         }
     };
+    if let serde_json::Value::String(text) = &env.payload {
+        // The relay sends what it read when it was not JSON: cut off at its stdin deadline, or
+        // not a hook payload at all.
+        tracing::warn!(
+            provider = %env.provider,
+            bytes = text.len(),
+            "hook payload is not JSON (relay stdin deadline?)"
+        );
+    }
     let ev = AgentEvent::from_envelope(&env, Utc::now());
-    app.watcher.ingest(ev).await;
+    // Ingest in order behind the registry lock, off this request (issue #20). Wait briefly so a
+    // caller usually reads its own hook back, but never for a poll: the relay gives up at 300ms.
+    let ingested = app.watcher.ingest_later(ev);
+    let _ = tokio::time::timeout(HOOK_REPLY_WAIT, ingested).await;
     Ok("ok")
 }
 
