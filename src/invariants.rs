@@ -109,7 +109,8 @@ pub struct Engine<I: Iterm + Clone + 'static> {
     pub cfg: Arc<Config>,
     pub watcher: Watcher<I>,
     pub contact: Contact,
-    docker_restarts: u32,
+    /// True while an alerted Docker outage is open (one alert per outage).
+    docker_alerted: bool,
 }
 
 impl<I: Iterm + Clone + 'static> Engine<I> {
@@ -118,7 +119,7 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
             cfg,
             watcher,
             contact,
-            docker_restarts: 0,
+            docker_alerted: false,
         }
     }
 
@@ -414,57 +415,40 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
         }
     }
 
+    /// Docker health is observed, never acted on: restarting Docker Desktop kills the
+    /// containers and builds other agents depend on, and a slow `docker info` is not a
+    /// frozen daemon. One alert per sustained outage; the user restarts it
+    /// (`iterm-orchestrator recover docker`).
     async fn docker(&mut self, ok: bool, failures: u32) {
-        let cfg = &self.cfg.docker;
         if ok {
-            if failures == 0 {
-                self.docker_restarts = 0;
+            if self.docker_alerted {
+                self.docker_alerted = false;
+                let _ = self
+                    .contact
+                    .notify("docker:back", "Docker is back", "Docker answers again.")
+                    .await;
             }
             return;
         }
-        if failures < cfg.failures_before_frozen {
+        if self.docker_alerted || failures < self.cfg.docker.failures_before_frozen {
             return;
         }
-        if self.docker_restarts >= cfg.restarts_before_reboot {
-            let _ = self
-                .contact
-                .notify("docker:reboot", "Docker is frozen and restarts failed", "Docker Desktop did not recover after restarting it. Recommend: iterm-orchestrator recover mac --yes (saves a relaunch plan and restarts the Mac).")
-                .await;
-            return;
-        }
-        self.docker_restarts += 1;
+        self.docker_alerted = true;
+        let _ = self.watcher.store.event(
+            "docker_unresponsive",
+            None,
+            &format!("failures={failures}"),
+        );
         let _ = self
             .contact
             .notify(
-                "docker:frozen",
-                "Docker looks frozen",
-                "Restarting Docker Desktop now.",
+                "docker:unresponsive",
+                "Docker is not answering",
+                &format!(
+                    "`docker info` failed {failures} checks in a row. Nothing was restarted. If Docker Desktop is stuck, run: iterm-orchestrator recover docker"
+                ),
             )
             .await;
-        match crate::recovery::restart_docker(cfg.timeout_secs).await {
-            Ok(()) => {
-                crate::recovery::log_restart(
-                    "docker",
-                    "frozen; restarted by iterm-orchestrator",
-                    &[],
-                );
-                let _ = self.watcher.store.event("docker_restarted", None, "ok");
-                let _ = self
-                    .contact
-                    .notify(
-                        "docker:back",
-                        "Docker is back",
-                        "Docker Desktop restarted and the daemon answers again.",
-                    )
-                    .await;
-            }
-            Err(e) => {
-                let _ = self
-                    .watcher
-                    .store
-                    .event("docker_restart_failed", None, &format!("{e:#}"));
-            }
-        }
     }
 }
 

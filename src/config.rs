@@ -240,8 +240,8 @@ pub struct InvariantsConfig {
 pub struct DockerConfig {
     pub check_every_secs: u64,
     pub timeout_secs: u64,
+    /// Consecutive failed checks before the user is alerted (Docker is never restarted automatically).
     pub failures_before_frozen: u32,
-    pub restarts_before_reboot: u32,
 }
 
 /// Prompt texts, loaded from `~/.iterm-orchestrator/prompts/*.md` (defaults written on first run).
@@ -442,8 +442,7 @@ impl Default for DockerConfig {
         Self {
             check_every_secs: 60,
             timeout_secs: 15,
-            failures_before_frozen: 3,
-            restarts_before_reboot: 2,
+            failures_before_frozen: 10,
         }
     }
 }
