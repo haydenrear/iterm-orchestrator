@@ -54,7 +54,8 @@ compaction = true
 docker_health = true
 
 [docker]
+# Observe only: the daemon never restarts Docker. It alerts once after this many
+# consecutive failed `docker info` checks; restart with `iterm-orchestrator recover docker`.
 check_every_secs = 60
 timeout_secs = 15
-failures_before_frozen = 3
-restarts_before_reboot = 2
+failures_before_frozen = 10
