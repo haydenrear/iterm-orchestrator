@@ -1,7 +1,12 @@
 # Handoff: Codex idle reads (issue #32, related #31)
 
-Branch `agent/issue-32-codex-idle-reads`. Not deployed: the running daemon keeps the old behaviour
-until the user merges, installs and restarts it.
+Branch `agent/issue-32-codex-idle-reads`, PR #33 (not merged). **Deployed from this branch on
+2026-11-15 07:05Z at the user's request:** `cargo build --release` here, installed to
+`~/.skill-manager/bin/cli/iterm-orchestrator` (previous binary kept as `iterm-orchestrator.pre-pr33`),
+`launchctl kickstart -k gui/$UID/com.iterm-orchestrator.daemon`. Three of four Codex tabs rebound
+within 9 s; `6AE33E40` has no readable cwd (`rtd info error`), so it can't bind (it was bound
+in memory before the restart). A plugin reinstall/sync builds `main` and would drop this fix until
+#33 merges.
 
 ## What changed
 - `codex::Tracker` (watcher-owned) now tracks open Codex tabs (`tabs`, set in `sync`, removed by
