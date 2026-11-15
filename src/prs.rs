@@ -1,9 +1,11 @@
 //! Agent PRs: every pull request an agent session opened is labelled `agent` on GitHub, so the
 //! user, the orchestrator agent and `list_prs` can tell them from the user's own (agents push with
 //! the user's `gh` login). Detection reads transcripts, Claude Code and Codex alike: a PR URL that
-//! follows a `gh pr create` (or a create-pull-request tool call) within a few lines. Every ten
-//! minutes the daemon scans the new bytes of each tracked project's recent transcripts, labels
-//! what it finds, and records it on the project (`agent_prs`).
+//! follows a `gh pr create` (or a create-pull-request tool call) within a few lines. Every thirty
+//! minutes the daemon scans the new bytes of the transcripts of sessions with an open tab (plus a
+//! last pass over sessions that closed since the previous scan), labels what it finds, and records
+//! it on the project (`agent_prs`). It never enumerates a project's history and never opens a Codex
+//! state db: with no open session it reads nothing (#31, #32).
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
@@ -13,6 +15,10 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::project::{AgentPr, ProjectRecord};
+use crate::session::{SessionRecord, SessionState};
+
+/// Scan period. A session that closed within this window (plus slack) still gets its final pass.
+const PERIOD_SECS: u64 = 1800;
 
 pub const LABEL: &str = "agent";
 
@@ -110,6 +116,46 @@ pub async fn label(slug: &str, number: u64) -> Result<()> {
     }
 }
 
+/// A transcript of a session the daemon tracks: its file, session id and provider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTranscript {
+    pub path: String,
+    pub session_id: String,
+    pub provider: String,
+}
+
+/// Sessions worth scanning: an open tab (not inactive, completed or closed, with a pane), or seen
+/// within `window` so a session that just closed gets its final pass. Grouped by project key.
+pub fn live_transcripts<'a>(
+    sessions: impl Iterator<Item = &'a SessionRecord>,
+    window: Duration,
+) -> HashMap<String, Vec<LiveTranscript>> {
+    let cutoff = Utc::now() - window;
+    let mut out: HashMap<String, Vec<LiveTranscript>> = HashMap::new();
+    for r in sessions {
+        let open = r.pane_id.is_some()
+            && matches!(
+                r.state,
+                SessionState::Discovered | SessionState::Active | SessionState::Stopped
+            );
+        if !open && r.last_seen < cutoff {
+            continue;
+        }
+        let (Some(project), Some(path)) = (r.project.as_ref(), r.transcript_path.as_ref()) else {
+            continue;
+        };
+        let v = out.entry(project.clone()).or_default();
+        if !v.iter().any(|t| &t.path == path) {
+            v.push(LiveTranscript {
+                path: path.clone(),
+                session_id: r.id.clone(),
+                provider: r.provider.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// Read offsets per transcript, so each scan reads only what was appended.
 #[derive(Default)]
 pub struct Scanner {
@@ -117,25 +163,30 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// New agent PRs in this project's transcripts since the last scan (first scan: last 7 days).
-    pub fn scan(&mut self, p: &ProjectRecord) -> Vec<AgentPr> {
+    /// New agent PRs in the given live transcripts of this project since the last scan (first
+    /// read of a transcript: its last 16 MiB). Only the listed files are touched.
+    pub fn scan(&mut self, p: &ProjectRecord, transcripts: &[LiveTranscript]) -> Vec<AgentPr> {
         let Some(slug) = p.github.as_ref().map(|g| g.slug().to_lowercase()) else {
             return vec![];
         };
         let known: Vec<u64> = p.agent_prs.iter().map(|a| a.number).collect();
         let mut found = Vec::new();
-        for t in crate::project::project_transcripts(p, Some(Utc::now() - Duration::days(7))) {
+        for t in transcripts {
+            let Ok(meta) = std::fs::metadata(&t.path) else {
+                continue;
+            };
+            let bytes = meta.len();
             let start = self
                 .offsets
                 .get(&t.path)
                 .copied()
-                .unwrap_or(t.bytes.saturating_sub(16 << 20));
-            if start >= t.bytes {
-                self.offsets.insert(t.path.clone(), t.bytes);
+                .unwrap_or(bytes.saturating_sub(16 << 20));
+            if start >= bytes {
+                self.offsets.insert(t.path.clone(), bytes);
                 continue;
             }
-            let text = read_range(&t.path, start, t.bytes);
-            self.offsets.insert(t.path.clone(), t.bytes);
+            let text = read_range(&t.path, start, bytes);
+            self.offsets.insert(t.path.clone(), bytes);
             for (owner, repo, number, url) in detect(&text) {
                 if format!("{owner}/{repo}").to_lowercase() != slug
                     || known.contains(&number)
@@ -174,20 +225,31 @@ fn read_range(path: &str, start: u64, end: u64) -> String {
 /// The daemon loop: scan every tracked project with a GitHub remote, label new agent PRs.
 pub async fn run<I: crate::iterm::Iterm + Clone + 'static>(watcher: crate::watcher::Watcher<I>) {
     let mut scanner = Scanner::default();
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(PERIOD_SECS));
     loop {
         tick.tick().await;
+        let live = {
+            let book = watcher.sessions.read().await;
+            live_transcripts(
+                book.map.values(),
+                Duration::seconds(PERIOD_SECS as i64 + 300),
+            )
+        };
+        if live.is_empty() {
+            continue;
+        }
         let projects: Vec<ProjectRecord> = watcher
             .projects
             .read()
             .await
             .map
             .values()
-            .filter(|p| p.github.is_some())
+            .filter(|p| p.github.is_some() && live.contains_key(&p.key))
             .cloned()
             .collect();
         for p in projects {
-            let found = tokio::task::block_in_place(|| scanner.scan(&p));
+            let ts = live.get(&p.key).cloned().unwrap_or_default();
+            let found = tokio::task::block_in_place(|| scanner.scan(&p, &ts));
             if found.is_empty() {
                 continue;
             }
@@ -220,6 +282,42 @@ pub async fn run<I: crate::iterm::Iterm + Clone + 'static>(watcher: crate::watch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rec(id: &str, pane: Option<&str>, state: SessionState, age_min: i64) -> SessionRecord {
+        let mut r = SessionRecord::new(
+            id,
+            "codex",
+            pane,
+            id,
+            Utc::now() - Duration::minutes(age_min),
+        );
+        r.state = state;
+        r.project = Some("gh-1".into());
+        r.transcript_path = Some(format!("/x/{id}.jsonl"));
+        r
+    }
+
+    #[test]
+    fn scans_only_open_or_just_closed_sessions() {
+        let rs = [
+            rec("open", Some("P1"), SessionState::Active, 600),
+            rec("stopped", Some("P2"), SessionState::Stopped, 600),
+            rec("just-closed", None, SessionState::Inactive, 10),
+            rec("old-inactive", None, SessionState::Inactive, 600),
+            rec("old-closed", Some("P3"), SessionState::Closed, 600),
+            rec("no-pane", None, SessionState::Active, 600),
+        ];
+        let live = live_transcripts(rs.iter(), Duration::minutes(35));
+        let mut ids: Vec<_> = live["gh-1"].iter().map(|t| t.session_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["just-closed", "open", "stopped"]);
+    }
+
+    #[test]
+    fn nothing_open_reads_nothing() {
+        let rs = [rec("old", None, SessionState::Inactive, 600)];
+        assert!(live_transcripts(rs.iter(), Duration::minutes(35)).is_empty());
+    }
 
     #[test]
     fn detects_created_prs_not_mentions() {

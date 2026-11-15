@@ -18,6 +18,11 @@
 //! watcher routes it by thread id to the tab bound here (`pane_of`).
 //! Without a state database (older Codex, the test container without one) rollouts are found by
 //! walking `sessions/` and reading their `session_meta`.
+//!
+//! The watcher's [`Tracker`] reads only while a Codex tab is open, only the homes those tabs
+//! need, and reopens a state db only after its stat (db + WAL) changed; reads go through
+//! `readonly_shm`, so an idle home is not written to (#32). The on-demand
+//! readers (`project_transcripts`, `agent::read_dirs`, `doctor`) still list every tracked home.
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::Serialize;
@@ -160,20 +165,91 @@ fn ms(v: i64) -> DateTime<Utc> {
 
 /// User threads (not sub-agents, reviews or archived) updated since `since`, newest first.
 pub fn user_threads(home: &Path, since: DateTime<Utc>) -> Vec<CodexThread> {
-    match state_db(home) {
-        Some(db) => threads_from_db(&db, since).unwrap_or_else(|e| {
-            tracing::debug!("codex state db {}: {e:#}", db.display());
-            threads_from_rollouts(home, since)
-        }),
-        None => threads_from_rollouts(home, since),
+    threads_in_home(home, state_db(home).as_deref(), since).0
+}
+
+/// [`user_threads`] with the state db already found. The flag is false when the db could not be
+/// read and the rollouts were scanned instead.
+fn threads_in_home(
+    home: &Path,
+    db: Option<&Path>,
+    since: DateTime<Utc>,
+) -> (Vec<CodexThread>, bool) {
+    match db {
+        Some(db) => match threads_from_db(db, since) {
+            Ok(ts) => (ts, true),
+            Err(e) => {
+                tracing::debug!("codex state db {}: {e:#}", db.display());
+                (threads_from_rollouts(home, since), false)
+            }
+        },
+        None => (threads_from_rollouts(home, since), true),
     }
 }
 
+/// `<db>-wal`, `<db>-shm`.
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut s = db.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// `file:` URI for a path (SQLite wants `%`, `?` and `#` escaped).
+fn sqlite_uri(db: &Path) -> String {
+    let mut out = String::from("file:");
+    for c in db.to_string_lossy().chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Read a Codex state db without writing to it (#32).
+///
+/// Codex keeps its state db in WAL mode. An ordinary read-only connection writes to the `-shm`:
+/// when it is the only connection (no Codex running in that home) it truncates the `-shm` and
+/// rebuilds the 32 KiB wal-index (`unixLockSharedMemory`; the writes `fs_usage` showed on every
+/// refresh), and otherwise it stores a read mark there. With `readonly_shm=1` SQLite maps the
+/// `-shm` read-only and writes nothing, and still reads the latest commit:
+/// - no other process has the db open: it reads the WAL itself into private memory
+///   (`walBeginShmUnreliable`);
+/// - Codex has it open: it locks an existing read mark at or below the WAL's last frame, which
+///   only holds back the checkpointer, and reads up to that last frame (`walTryBeginRead`).
+///
+/// It fails instead (`SQLITE_READONLY_CANTINIT`, or no `-shm` at all because Codex closed the db
+/// and SQLite removed it), and then an ordinary read-only open runs: one read mark, or an empty
+/// `-wal` and the `-shm` created once. `immutable=1` is never used: it skips locking and the WAL
+/// and reads stale or torn pages while Codex writes.
 fn threads_from_db(db: &Path, since: DateTime<Utc>) -> anyhow::Result<Vec<CodexThread>> {
+    match quiet_threads(db, since) {
+        Ok(ts) => return Ok(ts),
+        Err(e) => tracing::debug!("codex state db {} (readonly shm): {e:#}", db.display()),
+    }
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    query_threads(&conn, since)
+}
+
+/// The `readonly_shm=1` read of [`threads_from_db`].
+fn quiet_threads(db: &Path, since: DateTime<Utc>) -> anyhow::Result<Vec<CodexThread>> {
+    use rusqlite::OpenFlags as F;
+    let conn = rusqlite::Connection::open_with_flags(
+        format!("{}?mode=ro&readonly_shm=1", sqlite_uri(db)),
+        F::SQLITE_OPEN_READ_ONLY | F::SQLITE_OPEN_URI | F::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    query_threads(&conn, since)
+}
+
+fn query_threads(
+    conn: &rusqlite::Connection,
+    since: DateTime<Utc>,
+) -> anyhow::Result<Vec<CodexThread>> {
     conn.busy_timeout(std::time::Duration::from_millis(500))?;
     let cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('threads')")?
@@ -461,55 +537,223 @@ pub struct Binding {
     pub in_turn: bool,
 }
 
+/// The `.codex` home a rollout lives in (`<home>/sessions/...`).
+fn home_of_rollout(path: &str) -> Option<PathBuf> {
+    Path::new(path)
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "sessions"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+fn stat(p: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// What a state db looked like when it was read: its path, and mtime + size of it and its WAL.
+/// Every Codex commit moves the WAL (appended frames, or a rewind with a new mtime) and every
+/// checkpoint moves the db, so an equal stamp means the threads read last are still current.
+#[derive(Debug, Clone, PartialEq)]
+struct Stamp {
+    db: PathBuf,
+    db_at: (std::time::SystemTime, u64),
+    wal_at: Option<(std::time::SystemTime, u64)>,
+}
+
+impl Stamp {
+    fn of(db: &Path) -> Option<Stamp> {
+        Some(Stamp {
+            db: db.to_path_buf(),
+            db_at: stat(db)?,
+            // An empty WAL holds nothing: the same as none (a first ordinary open creates it).
+            wal_at: stat(&sidecar(db, "-wal")).filter(|(_, len)| *len > 0),
+        })
+    }
+}
+
+/// One home's threads as last read.
+#[derive(Debug, Default)]
+struct HomeIndex {
+    /// The home directory's mtime when `db` was looked up: a new `state_<n>.sqlite` changes it.
+    dir_at: Option<std::time::SystemTime>,
+    db: Option<PathBuf>,
+    /// `None`: read again next refresh (no state db, a failed read, or a write during the read).
+    stamp: Option<Stamp>,
+    threads: Vec<CodexThread>,
+}
+
+/// One open Codex tab: its cwd and the home found above it when it appeared or moved.
+#[derive(Debug)]
+struct Tab {
+    cwd: String,
+    home: Option<PathBuf>,
+}
+
 /// Per-tab Codex state kept by the watcher.
+///
+/// Reads only what an open Codex tab needs (#32): nothing while no Codex tab is open; otherwise
+/// the default home, the home above each tab's cwd, the home of each tab's bound thread, and the
+/// homes of Codex processes running when a tab last appeared or changed cwd (`ps`, only then).
+/// Tracked projects' `.codex` homes are left to the on-demand readers (`project_transcripts`,
+/// `agent::read_dirs`, `doctor`). Each refresh stats a home's state db and WAL and reopens the db
+/// only when they changed; homes without a state db (older Codex) are rescanned.
 #[derive(Debug, Default)]
 pub struct Tracker {
     pub bindings: HashMap<String, Binding>,
     threads: Vec<CodexThread>,
     refreshed: Option<std::time::Instant>,
-    /// The Codex homes read, rediscovered at most every 60 s (projects, worktrees, `ps`).
-    homes: Vec<PathBuf>,
-    homes_at: Option<std::time::Instant>,
-    /// Homes found above Codex tab cwds, kept even when no project tracks them.
-    tab_homes: Vec<PathBuf>,
+    /// Open Codex tabs by pane.
+    tabs: HashMap<String, Tab>,
+    /// Homes of running Codex processes, found when a tab last appeared or changed cwd.
+    running: Vec<PathBuf>,
+    index: HashMap<PathBuf, HomeIndex>,
+    /// State db opens and rollout scans, for tests and debugging.
+    reads: usize,
+    /// Tests: the default home instead of `codex_home()`, and no `ps`.
+    default_home: Option<PathBuf>,
+    no_ps: bool,
     /// Threads were set by a test: never re-read the disk.
     pinned: bool,
 }
 
 impl Tracker {
-    /// The thread index, refreshed at most every 10 s. The set of homes it reads is
-    /// rediscovered at most every 60 s, or at once when a tab shows a new one.
+    #[cfg(test)]
+    pub fn isolated(default_home: PathBuf) -> Tracker {
+        Tracker {
+            default_home: Some(default_home),
+            no_ps: true,
+            ..Tracker::default()
+        }
+    }
+
+    /// State db opens and rollout scans so far.
+    #[cfg(test)]
+    pub fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// Make the next `sync` refresh (tests; the refresh is otherwise at most every 10 s).
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        self.refreshed = None;
+    }
+
+    /// The homes an open Codex tab needs, default first.
+    fn live_homes(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.default_home.clone().unwrap_or_else(codex_home)];
+        let bound = self
+            .bindings
+            .iter()
+            .filter(|(p, _)| self.tabs.contains_key(*p))
+            .filter_map(|(_, b)| home_of_rollout(&b.thread.rollout_path));
+        let above = self.tabs.values().filter_map(|t| t.home.clone());
+        for h in above.chain(bound).chain(self.running.iter().cloned()) {
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// The thread index of the live homes, refreshed at most every 10 s, and then only from the
+    /// homes whose state db changed. No open Codex tab: nothing is read.
     pub fn threads(&mut self) -> &[CodexThread] {
-        let due = |t: Option<std::time::Instant>, secs| {
-            t.map(|t| t.elapsed().as_secs() >= secs).unwrap_or(true)
-        };
-        if !self.pinned && due(self.refreshed, 10) {
-            if due(self.homes_at, 60) {
-                self.tab_homes.retain(|h| h.join("sessions").is_dir());
-                self.homes = codex_homes(&tracked_dirs());
-                for h in &self.tab_homes {
-                    if !self.homes.contains(h) {
-                        self.homes.push(h.clone());
+        let due = self
+            .refreshed
+            .map(|t| t.elapsed().as_secs() >= 10)
+            .unwrap_or(true);
+        if self.pinned || !due || self.tabs.is_empty() {
+            return &self.threads;
+        }
+        // A tab not bound yet may be waiting for its home to appear (Codex creates `sessions/`
+        // with the first thread): look above its cwd again. Stats only, no `ps`.
+        for (pane, tab) in self.tabs.iter_mut() {
+            if tab.home.is_none() && !self.bindings.contains_key(pane) {
+                tab.home = home_above(&tab.cwd);
+            }
+        }
+        let homes = self.live_homes();
+        self.index.retain(|h, _| homes.contains(h));
+        let since = Utc::now() - chrono::Duration::days(30);
+        for h in &homes {
+            self.refresh_home(h, since);
+        }
+        let mut by_id: HashMap<&str, &CodexThread> = HashMap::new();
+        for h in &homes {
+            for t in self.index.get(h).map(|i| &i.threads[..]).unwrap_or(&[]) {
+                match by_id.get(t.id.as_str()) {
+                    Some(have) if have.updated >= t.updated => {}
+                    _ => {
+                        by_id.insert(&t.id, t);
                     }
                 }
-                self.homes_at = Some(std::time::Instant::now());
             }
-            self.threads = user_threads_in(&self.homes, Utc::now() - chrono::Duration::days(30));
-            self.refreshed = Some(std::time::Instant::now());
         }
+        let mut merged: Vec<CodexThread> = by_id.into_values().cloned().collect();
+        merged.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.threads = merged;
+        self.refreshed = Some(std::time::Instant::now());
         &self.threads
     }
 
-    /// Note the Codex home above a tab's cwd; a home not read yet forces a refresh.
-    fn see_cwd(&mut self, cwd: &str) {
-        let Some(h) = home_above(cwd) else {
-            return;
+    /// Re-read one home unless its state db is as it was at the last read.
+    fn refresh_home(&mut self, home: &Path, since: DateTime<Utc>) {
+        let dir_at = std::fs::metadata(home).and_then(|m| m.modified()).ok();
+        let have = self.index.get(home);
+        let db = match have {
+            Some(i) if dir_at.is_some() && i.dir_at == dir_at => i.db.clone(),
+            _ => state_db(home),
         };
-        if !self.homes.contains(&h) && !self.tab_homes.contains(&h) {
-            self.tab_homes.push(h);
-            self.homes_at = None;
-            self.refreshed = None;
+        // Stamped before the read: a commit during it leaves the stamp stale and forces a re-read.
+        let before = db.as_deref().and_then(Stamp::of);
+        if before.is_some() && have.and_then(|i| i.stamp.as_ref()) == before.as_ref() {
+            return;
         }
+        if have.is_none() && db.is_none() && !home.join("sessions").is_dir() {
+            // No Codex here (a default home that was never used): nothing to read or remember.
+            return;
+        }
+        self.reads += 1;
+        let (threads, ok) = threads_in_home(home, db.as_deref(), since);
+        let after = db.as_deref().and_then(Stamp::of);
+        let stamp = before.filter(|b| ok && after.as_ref() == Some(b));
+        self.index.insert(
+            home.to_path_buf(),
+            HomeIndex {
+                dir_at,
+                db,
+                stamp,
+                threads,
+            },
+        );
+    }
+
+    /// Note an open Codex tab. A new tab, or one whose cwd changed, rediscovers homes: the one
+    /// above its cwd, and those of running Codex processes (`ps`).
+    fn see_tab(&mut self, pane: &str, cwd: &str) {
+        if self.tabs.get(pane).is_some_and(|t| t.cwd == cwd) {
+            return;
+        }
+        self.tabs.insert(
+            pane.to_string(),
+            Tab {
+                cwd: cwd.to_string(),
+                home: home_above(cwd),
+            },
+        );
+        if !self.no_ps && !self.pinned {
+            self.running = running_homes();
+        }
+        self.refreshed = None;
+    }
+
+    /// The pane is no longer a Codex tab (Codex exited). Its binding stays, so the same thread
+    /// in a restarted Codex is not announced as new; its homes stop being read.
+    pub fn leave(&mut self, pane: &str) {
+        // The index stays: reads stop with the last tab, and a Codex child that briefly holds
+        // the foreground must not cost a full re-read when Codex is back.
+        self.tabs.remove(pane);
     }
 
     #[cfg(test)]
@@ -528,7 +772,7 @@ impl Tracker {
         proc_started: Option<DateTime<Utc>>,
         working: bool,
     ) -> Option<(CodexThread, Option<Vec<RolloutEvent>>)> {
-        self.see_cwd(cwd);
+        self.see_tab(pane, cwd);
         let taken: Vec<String> = self
             .bindings
             .iter()
@@ -618,6 +862,7 @@ impl Tracker {
     }
 
     pub fn forget(&mut self, pane: &str) {
+        self.leave(pane);
         self.bindings.remove(pane);
     }
 }
@@ -1033,5 +1278,201 @@ mod tests {
             ts.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             vec!["main"]
         );
+    }
+
+    const THREADS_DDL: &str = "PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, agent_path TEXT, thread_source TEXT);";
+
+    fn insert_thread(c: &rusqlite::Connection, id: &str, rollout: &str, cwd: &str) {
+        let now = Utc::now().timestamp_millis();
+        c.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, 0, NULL, 'user')",
+            rusqlite::params![id, rollout, cwd, now],
+        )
+        .unwrap();
+    }
+
+    fn ids(ts: &[CodexThread]) -> Vec<&str> {
+        let mut v: Vec<&str> = ts.iter().map(|t| t.id.as_str()).collect();
+        v.sort();
+        v
+    }
+
+    fn age(p: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    fn mtime(p: &Path) -> std::time::SystemTime {
+        std::fs::metadata(p).unwrap().modified().unwrap()
+    }
+
+    /// A home whose Codex is gone, its last commits still in the WAL (#32): the read sees them and
+    /// leaves the `-shm` alone, where an ordinary read-only open truncates and rebuilds it.
+    #[test]
+    fn an_idle_state_db_is_read_without_writing_its_shm() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("live/state_5.sqlite");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        let w = rusqlite::Connection::open(&live).unwrap();
+        w.execute_batch(THREADS_DDL).unwrap();
+        w.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+        insert_thread(&w, "in-wal", "/r/a.jsonl", "/w/app");
+        // Snapshot the files while the writer is up, as a crashed or killed Codex leaves them.
+        let copy = |name: &str| {
+            let to = d.path().join(name);
+            std::fs::create_dir_all(&to).unwrap();
+            for f in ["state_5.sqlite", "state_5.sqlite-wal", "state_5.sqlite-shm"] {
+                std::fs::copy(live.parent().unwrap().join(f), to.join(f)).unwrap();
+            }
+            to.join("state_5.sqlite")
+        };
+        let (quiet, plain) = (copy("quiet"), copy("plain"));
+        drop(w);
+        assert!(std::fs::metadata(sidecar(&quiet, "-wal")).unwrap().len() > 0);
+        for db in [&quiet, &plain] {
+            age(&sidecar(db, "-shm"));
+        }
+        let since = Utc::now() - chrono::Duration::days(1);
+        let shm_before = std::fs::read(sidecar(&quiet, "-shm")).unwrap();
+        let stamp = mtime(&sidecar(&quiet, "-shm"));
+        assert_eq!(
+            ids(&threads_from_db(&quiet, since).unwrap()),
+            vec!["in-wal"]
+        );
+        assert_eq!(mtime(&sidecar(&quiet, "-shm")), stamp, "-shm not written");
+        assert_eq!(std::fs::read(sidecar(&quiet, "-shm")).unwrap(), shm_before);
+        // The control: the open this replaces writes the -shm.
+        let stamp = mtime(&sidecar(&plain, "-shm"));
+        let c = rusqlite::Connection::open_with_flags(
+            &plain,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(ids(&query_threads(&c, since).unwrap()), vec!["in-wal"]);
+        drop(c);
+        assert_ne!(mtime(&sidecar(&plain, "-shm")), stamp);
+    }
+
+    /// Codex (another process) has the db open: the quiet read returns the latest commit and
+    /// writes nothing, whether or not a read mark sits on the WAL's last frame.
+    #[test]
+    fn a_live_state_db_read_always_sees_the_last_commit() {
+        use std::io::{BufRead, Write};
+        let Ok(mut cli) = std::process::Command::new("sqlite3")
+            .arg("-batch")
+            .arg(":memory:")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("no sqlite3 on PATH: skipped");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("state_5.sqlite");
+        let mut stdin = cli.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(cli.stdout.take().unwrap());
+        let mut run = |sql: &str| {
+            writeln!(stdin, "{sql}\nSELECT 'ok';").unwrap();
+            stdin.flush().unwrap();
+            loop {
+                let mut l = String::new();
+                out.read_line(&mut l).unwrap();
+                if l.trim() == "ok" {
+                    break;
+                }
+            }
+        };
+        run(&format!(".open '{}'", db.display()));
+        run(THREADS_DDL);
+        run("INSERT INTO threads VALUES ('t1', '/r/1.jsonl', '/w/app', 0, 0, 0, 0, 0, NULL, 'user');");
+        let since = Utc::now() - chrono::Duration::days(30_000);
+        // The quiet read itself, after each commit: the latest rows, and the -shm untouched.
+        let quiet = |want: Vec<&str>| {
+            age(&sidecar(&db, "-shm"));
+            let stamp = mtime(&sidecar(&db, "-shm"));
+            // A read mark goes through the mmap'd -shm, which need not move its mtime: compare bytes.
+            let bytes = std::fs::read(sidecar(&db, "-shm")).unwrap();
+            assert_eq!(ids(&quiet_threads(&db, since).unwrap()), want);
+            assert_eq!(mtime(&sidecar(&db, "-shm")), stamp, "-shm not written");
+            assert_eq!(
+                std::fs::read(sidecar(&db, "-shm")).unwrap(),
+                bytes,
+                "-shm not written"
+            );
+        };
+        // The insert left no read mark on the WAL's last frame; the read still sees it.
+        quiet(vec!["t1"]);
+        run("SELECT count(*) FROM threads;");
+        quiet(vec!["t1"]);
+        run("INSERT INTO threads VALUES ('t2', '/r/2.jsonl', '/w/app', 0, 0, 0, 0, 0, NULL, 'user');");
+        quiet(vec!["t1", "t2"]);
+        assert_eq!(ids(&threads_from_db(&db, since).unwrap()), vec!["t1", "t2"]);
+        drop(stdin);
+        let _ = cli.wait();
+    }
+
+    /// A tab's home is reopened only when its state db or WAL changed; tracked homes that no
+    /// tab uses are never read (#32).
+    #[test]
+    fn an_unchanged_state_db_is_not_reopened() {
+        let d = tempfile::tempdir().unwrap();
+        let default = d.path().join("home/.codex"); // never used: no sessions, no db
+        std::fs::create_dir_all(&default).unwrap();
+        let (a, b) = (d.path().join("wt-a"), d.path().join("wt-b"));
+        let mut rollouts = vec![];
+        for wt in [&a, &b] {
+            let home = wt.join(".codex");
+            let cwd = wt.to_string_lossy().into_owned();
+            let r = write_rollout(&home, "x", serde_json::json!({"id": "x", "cwd": cwd}));
+            let c = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            c.execute_batch(THREADS_DDL).unwrap();
+            let id = format!("t-{}", wt.file_name().unwrap().to_string_lossy());
+            insert_thread(&c, &id, &r.to_string_lossy(), &cwd);
+            rollouts.push(r);
+        }
+        let cwd_a = a.to_string_lossy().into_owned();
+        let mut tr = Tracker::isolated(default.clone());
+        let (t, evs) = tr.sync("P", &cwd_a, None, false).unwrap();
+        assert_eq!((t.id.as_str(), evs.is_none()), ("t-wt-a", true));
+        assert_eq!(
+            tr.reads(),
+            1,
+            "only the tab's home; wt-b and the unused default are not read"
+        );
+        for _ in 0..3 {
+            tr.expire();
+            tr.sync("P", &cwd_a, None, false).unwrap();
+        }
+        assert_eq!(tr.reads(), 1, "unchanged stat: no reopen");
+        // Codex records a new thread in the tab's home: the next refresh reads it.
+        let c = rusqlite::Connection::open(a.join(".codex/state_5.sqlite")).unwrap();
+        insert_thread(&c, "t-new", &rollouts[0].to_string_lossy(), &cwd_a);
+        drop(c);
+        tr.expire();
+        tr.sync("P", &cwd_a, None, false).unwrap();
+        assert_eq!(tr.reads(), 2);
+        assert_eq!(ids(tr.threads()), vec!["t-new", "t-wt-a"]);
+        // Codex exits in the tab: nothing more is read, whatever changes.
+        tr.leave("P");
+        let c = rusqlite::Connection::open(a.join(".codex/state_5.sqlite")).unwrap();
+        insert_thread(&c, "t-later", &rollouts[0].to_string_lossy(), &cwd_a);
+        drop(c);
+        tr.expire();
+        tr.threads();
+        assert_eq!(tr.reads(), 2, "no Codex tab: no reads");
+    }
+
+    #[test]
+    fn a_rollout_names_its_home() {
+        assert_eq!(
+            home_of_rollout("/v/wt/.codex/sessions/2026/11/01/rollout-x.jsonl"),
+            Some(PathBuf::from("/v/wt/.codex"))
+        );
+        assert_eq!(home_of_rollout("/r/x.jsonl"), None);
     }
 }

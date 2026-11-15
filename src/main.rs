@@ -901,7 +901,7 @@ async fn doctor(cfg: &Config) -> Result<()> {
     let homes = codex::codex_homes(&codex::tracked_dirs());
     if homes.len() > 1 {
         println!(
-            "{} {} more Codex home(s) read: {}",
+            "{} {} more Codex home(s) (read on demand; live only under an open Codex tab): {}",
             ok(true),
             homes.len() - 1,
             homes[1..]

@@ -398,6 +398,24 @@ catch:
     could_not_have_caught: "the container graph posts hooks with urllib (closes its request body) and never runs the relay under a caller that holds stdin; FakeIterm answers inspect/contents instantly, so the poll never holds the lock long"
     skill_change: none
 
+  - id: ITO-HOST-CODEX-IDLE-READS
+    summary: "The Codex tracker reopened every known Codex home's state_<n>.sqlite every 10 s whenever any Codex tab was open: ~/.codex, every tracked project's <dir>/.codex and running app-servers' homes, changed or not. Every 60 s it ran ps and a stat sweep over ~50 tracked dirs. A read-only open of a WAL db with no other connection truncates the -shm and rebuilds the 32 KiB wal-index, so each refresh wrote to homes on an external NVMe with no Codex running there, and the drive never idled (PCIe link drops)."
+    anchor: UNMODELED/transcript-index
+    anchor_note: "Internal models neither Codex homes nor I/O; the binding decisions it does reach through UserPrompt/AgentActivity/Stop are unchanged"
+    channel: host-smoke
+    channel_note: "issue #32 (and #31); the owner's sudo fs_usage showed 4 KB + 28 KB -shm writes per db per refresh by the daemon on /Volumes/dev/*/.codex"
+    area: "codex::Tracker::threads (home set from codex_homes(tracked_dirs()), 10 s re-read, 60 s rediscovery); codex::threads_from_db (SQLITE_OPEN_READ_ONLY)"
+    impact: "steady I/O on idle disks; on the owner's external Thunderbolt NVMe, NVMe CommandTimeout and PCI link down (51 unsafe shutdowns out of 64 power cycles)"
+    fixed_by: "Tracker reads only while a Codex tab is open (tabs noted in sync, dropped by leave/forget; the watcher calls leave for any pane that is not Codex). Live homes: the default home, home_above each tab's cwd (looked up when the tab appears or changes cwd, and again while it is unbound), the home of each tab's bound thread, and running app-server homes from ps run only on tab appearance or cwd change. Per home, a Stamp (db path + mtime/size of db and non-empty WAL, taken before the read and kept only if unchanged after) gates reopening. threads_from_db first reads with readonly_shm=1 (the -shm mapped read-only: SQLite reads the WAL privately when no other process holds it, else locks an existing read mark and still reads to the last frame) and falls back to an ordinary read-only open only on error (no -shm, SQLITE_READONLY_CANTINIT). Never immutable=1."
+    pinned_by:
+      - "watcher::tests::polls_read_codex_homes_only_while_a_codex_tab_is_open (through apply_poll: shell tab 0 reads, Codex tab 1, unchanged 1, changed 2, Codex exited 2; mutations dropping leave() or the stamp gate are caught)"
+      - "independent pre-PR review for #32: an earlier header/F_GETLK guard assumed a readonly_shm reader could read a stale snapshot; SQLite reads to the last frame regardless of which mark it locks, so the guard was removed (it only added read-mark writes)"
+      - "codex::tests::an_unchanged_state_db_is_not_reopened (another tracked worktree home and an unused default are never read; mutation dropping the stamp gate is caught)"
+      - "codex::tests::an_idle_state_db_is_read_without_writing_its_shm (WAL content left by a dead writer is read, -shm mtime and bytes unchanged; the ordinary open on a copy rewrites it)"
+      - "codex::tests::a_live_state_db_read_always_sees_the_last_commit (writer is a separate sqlite3 process; the quiet read returns each commit, with and without a read mark on the last frame, and leaves -shm bytes and mtime unchanged; mutation dropping readonly_shm is caught here and in the idle test; skips without a sqlite3 CLI)"
+    could_not_have_caught: "cargo tests count opens and check -shm mtimes, not disk I/O; the owner's fs_usage acceptance (5 min, no Codex tab / one idle tab) needs the deployed daemon and sudo. The container graph has no state db, so its Codex home takes the rollout-scan path, which is not stamp-gated"
+    skill_change: none
+
 reach:
   - invariant: Rundown.UserPanePreserved
     enforced_on:
