@@ -96,6 +96,12 @@ call, a finished turn, a resumed thread) makes the same record active again. So
 both get session ids, stops, completion, transcripts, `reopen` (`codex resume <id>`) and
 harvests (`codex exec fork <id> --ephemeral -s read-only`).
 
+While no Codex tab is open the daemon reads no Codex home. With one open it reads only the
+homes those tabs use (the home above the tab's cwd, its bound thread's home, `~/.codex`, and
+running app-servers' homes, looked up when a tab appears or changes cwd). It stats the thread
+index every 10 s and reopens it only after it changed, read-only with the `-shm` mapped read-only
+(`readonly_shm`), so an idle drive stays idle.
+
 ### Agent PRs
 
 Every ten minutes the daemon scans recent transcripts (Claude and Codex) for PRs an agent created

@@ -483,6 +483,9 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
                     let started = info.started.filter(|_| info.command.contains("codex"));
                     codex_events.extend(self.codex_sync(&s.id, &cwd, started, s.processing, now));
                 }
+            } else if let Ok(mut c) = self.codex.lock() {
+                // Not (or no longer) a Codex tab: its Codex homes stop being read (#32).
+                c.leave(&s.id);
             }
 
             // A prompt since this screen was read started a new turn (and cleared `completed_at`):
@@ -1267,6 +1270,81 @@ mod tests {
         ))
         .await;
         assert_eq!(rec(w, "parent").await.unwrap().user_prompts, 2);
+    }
+
+    fn probed(id: &str, command: &str, cwd: &std::path::Path) -> Probed {
+        Probed {
+            session: crate::iterm::Session {
+                id: id.into(),
+                window: 1,
+                tab: 1,
+                name: format!("tab {id}"),
+                tty: "/dev/ttys009".into(),
+                processing: false,
+                at_prompt: true,
+            },
+            info: crate::iterm::TtyInfo {
+                pid: Some(1),
+                command: command.into(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                started: None,
+            },
+            screen: String::new(),
+            at: Utc::now(),
+        }
+    }
+
+    /// No Codex tab: polls read no Codex home, however its state db changes. A Codex tab reads
+    /// its home once and then only after a change; when Codex exits the reads stop (#32).
+    #[tokio::test]
+    async fn polls_read_codex_homes_only_while_a_codex_tab_is_open() {
+        let r = rig(&[]);
+        let w = &r.w;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join(".codex");
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let db = home.join("state_5.sqlite");
+        let write = |id: &str| {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS threads (id TEXT, rollout_path TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER);").unwrap();
+            let now = Utc::now().timestamp();
+            c.execute(
+                "INSERT INTO threads VALUES (?1, '/nonexistent/r.jsonl', ?2, ?3, ?3)",
+                rusqlite::params![id, d.path().to_string_lossy(), now],
+            )
+            .unwrap();
+        };
+        write("t1");
+        *w.codex.lock().unwrap() = crate::codex::Tracker::isolated(home.clone());
+        let reads = || w.codex.lock().unwrap().reads();
+        let poll = |command: &'static str| {
+            let p = probed("P1", command, d.path());
+            async move {
+                w.codex.lock().unwrap().expire();
+                w.apply_poll(vec![p]).await
+            }
+        };
+        for _ in 0..3 {
+            poll("-zsh").await;
+            write("t-more");
+        }
+        assert_eq!(reads(), 0, "no Codex tab: no reads");
+        poll("codex").await;
+        assert_eq!(reads(), 1);
+        assert!(
+            w.codex.lock().unwrap().bindings.contains_key("P1"),
+            "the tab bound"
+        );
+        poll("codex").await;
+        poll("codex").await;
+        assert_eq!(reads(), 1, "unchanged: no reopen");
+        write("t2");
+        poll("codex").await;
+        assert_eq!(reads(), 2, "changed: read again");
+        poll("-zsh").await;
+        write("t3");
+        poll("-zsh").await;
+        assert_eq!(reads(), 2, "Codex exited: no reads");
     }
 
     #[tokio::test]
