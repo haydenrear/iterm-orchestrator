@@ -915,6 +915,31 @@ mod tests {
         // A missing folder is never passed (and is not reported as untrusted either).
         assert!(!a.contains(&"/r/app".to_string()));
         assert!(!skipped.contains(&"/r/app".to_string()));
+        // A trusted folder is passed; an untrusted repository is reported instead (#35).
+        let cfgdir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(cfgdir.path()).unwrap();
+        let (ok, bad) = (base.join("ok"), base.join("bad"));
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::create_dir_all(bad.join(".git")).unwrap();
+        let ok_s = ok.to_string_lossy().into_owned();
+        let bad_s = bad.to_string_lossy().into_owned();
+        std::fs::write(
+            base.join(".claude.json"),
+            serde_json::json!({"projects": {ok_s.clone(): {"hasTrustDialogAccepted": true}}})
+                .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &base);
+        let opts2 = RunOpts {
+            add_dirs: vec![ok_s.clone(), bad_s.clone()],
+            ..opts.clone()
+        };
+        let (cmd2, _, skipped2) = build_command(&cfg, Some("hello"), true, &opts2).unwrap();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let a2 = args(&cmd2);
+        assert!(a2.windows(2).any(|w| w == ["--add-dir", ok_s.as_str()]));
+        assert!(!a2.contains(&bad_s));
+        assert!(skipped2.contains(&bad_s));
         assert!(!a.contains(&"hello".to_string()), "the task goes on stdin");
         assert!(!a.contains(&"--session-id".to_string()) && save.is_none());
         let (inter, save, _) = build_command(&cfg, None, true, &RunOpts::default()).unwrap();

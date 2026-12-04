@@ -434,11 +434,10 @@ impl<I: Iterm + Clone + 'static> Engine<I> {
             return;
         }
         self.docker_alerted = true;
-        let _ = self.watcher.store.event(
-            "docker_unresponsive",
-            None,
-            &format!("failures={failures}"),
-        );
+        let _ =
+            self.watcher
+                .store
+                .event("docker_unresponsive", None, &format!("failures={failures}"));
         let _ = self
             .contact
             .notify(

@@ -912,7 +912,7 @@ async fn doctor(cfg: &Config) -> Result<()> {
                 .join(", ")
         );
     }
-    let trusted = trust::folder_trusted(&trust::accepted_folders(), &config::home_dir());
+    let trusted = trust::trusted_live(&config::home_dir());
     println!(
         "{} agent folder trusted by Claude Code{}",
         ok(trusted),
