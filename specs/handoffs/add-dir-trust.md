@@ -35,3 +35,14 @@ Branch `fix-35-add-dir-trust`. Not deployed: the running daemon was not rebuilt,
   against Claude Code. Watch the next scheduled runs after deploy for any trust stall.
 - The program model was not changed: the agent's command line is outside `Internal.tla`
   (attribution row `ITO-HOST-ADD-DIR-TRUST`, `UNMODELED/agent-launch`).
+
+## Update 2026-12-03 (review of #38)
+- The transcript rule is gone. Claude Code 2.1.335 (read from the binary: `uUn`/`FT`/`NT`) never reads
+  transcripts. It keys a repository's trust by its canonical root, so a linked worktree of a trusted repo
+  is trusted. `trust.rs` now follows the worktree's `.git` -> `gitdir` -> `commondir` to the main repo, and
+  resolves symlinks first. The walk to the git boundary was already right.
+- `~/.iterm-orchestrator` passes with `hasTrustDialogAccepted: false` because it is not a git repo and `/`
+  is trusted on this host (the walk), not because of a transcript.
+- Read-only probe 2026-12-03: 33 kept, 2 left out (`hyper-experiments-skill/.skill-manager/plugins/tla-spec-dev`,
+  `meta-harness/.skill-manager/skills/tracing-observability`). It matches an emulation of Claude Code's rule
+  folder for folder. `tla-spec-dev-wsa` (worktree of a trusted repo, no transcript) is now kept.

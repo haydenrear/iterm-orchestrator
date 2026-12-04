@@ -424,12 +424,13 @@ catch:
     channel_note: "issue #35; 10 of 33 add-dirs had no hasTrustDialogAccepted entry in ~/.claude.json (*-worktrees siblings, .skill-manager/plugins/<unit>, .skill-manager/skills/<unit>)"
     area: "agent::claude_session_flags (opts.add_dirs chained with read_dirs(), unfiltered); schedule project_review add_dirs = p.paths()"
     impact: "scheduled runs hang until their timeout; the orchestrator misses checks and reviews"
-    fixed_by: "src/trust.rs: pass --add-dir only for a folder Claude Code already trusts (hasTrustDialogAccepted true, or an interactive `entrypoint: cli` transcript, since newer Claude Code no longer sets the flag), or one under a trusted ancestor with no .git in between; dedupe, drop missing. ~/.claude.json is read, never written: granting trust on the user's behalf was rejected as undermining oversight. Each folder left out is logged at info, recorded once per run as an untrusted_add_dirs event, and appended to the run's task so the orchestrator reports it for the user to trust by hand."
+    fixed_by: "src/trust.rs: pass --add-dir only for a folder Claude Code already trusts (hasTrustDialogAccepted true for the resolved folder, for an ancestor with no .git in between, or for a linked worktree's main repository, as Claude Code 2.1.335 keys trust by canonical repo root); dedupe, drop missing. ~/.claude.json is read, never written: granting trust on the user's behalf was rejected as undermining oversight. Each folder left out is logged at info, recorded once per run as an untrusted_add_dirs event, and appended to the run's task so the orchestrator reports it for the user to trust by hand."
     pinned_by:
       - "trust::tests::nested_repo_skipped_plain_subdir_kept_missing_dropped (nested .git dir, a folder inside it, a linked worktree with a .git file, a duplicate, a missing path)"
       - "trust::tests::trusted_nested_repo_and_trusted_ancestor_of_root"
-      - "trust::tests::interactive_transcript_counts_as_trusted"
-      - "agent::tests::claude_commands (a missing add-dir is not passed)"
+      - "trust::tests::worktree_of_trusted_repo_kept_submodule_and_untrusted_worktree_not (mutation-checked)"
+      - "trust::tests::symlink_is_judged_at_its_target"
+      - "agent::tests::claude_commands (a missing add-dir is dropped, a trusted one passed, an untrusted repo reported)"
     could_not_have_caught: "the container graph's fake agent never runs real Claude Code, so there is no trust dialog there; cargo tests do not read the real ~/.claude.json. A read-only probe against the host config on 2026-12-02 kept 31 and skipped 4, the incident folder among them"
     skill_change: none
 
