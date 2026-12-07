@@ -21,6 +21,9 @@ static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // Tab mutations are short; attaching must not wait for a scheduled turn to finish.
 static REMOTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Where to save a new persistent session id, and the id.
+pub type SessionSave = Option<(PathBuf, String)>;
+
 /// What a headless run gets beyond the task.
 #[derive(Debug, Clone, Default)]
 pub struct RunOpts {
@@ -64,13 +67,41 @@ pub fn claude_allowed_tools(cfg: &Config) -> String {
         .join(",")
 }
 
+/// The run's `--add-dir` folders that Claude Code already trusts, and the ones left out (#35).
+/// The daemon never grants trust itself: each folder left out is logged and recorded once here
+/// for the user to trust by hand.
+pub fn trusted_add_dirs(opts: &RunOpts) -> (Vec<String>, Vec<String>) {
+    let (keep, skipped) =
+        crate::trust::partition_live(opts.add_dirs.iter().cloned().chain(read_dirs()));
+    for d in &skipped {
+        tracing::info!(run = %opts.label, dir = %d, "--add-dir skipped: Claude Code has not trusted it");
+    }
+    if !skipped.is_empty() {
+        if let Ok(store) = crate::state::Store::open(&Config::db_path()) {
+            let _ = store.event(
+                "untrusted_add_dirs",
+                None,
+                &format!("{}: {}", opts.label, skipped.join(", ")),
+            );
+        }
+    }
+    (keep, skipped)
+}
+
 /// Flags shared by headless and Remote Control sessions: MCP, model, effort, permissions, dirs.
-fn claude_session_flags(c: &mut Command, cfg: &Config, opts: &RunOpts, mcp: &std::path::Path) {
+/// Returns the `--add-dir` folders left out because Claude Code has not trusted them.
+fn claude_session_flags(
+    c: &mut Command,
+    cfg: &Config,
+    opts: &RunOpts,
+    mcp: &std::path::Path,
+) -> Vec<String> {
     c.arg("--mcp-config").arg(mcp).arg("--strict-mcp-config");
     if !cfg.agent.permission_mode.is_empty() {
         c.arg("--permission-mode").arg(&cfg.agent.permission_mode);
     }
-    for d in opts.add_dirs.iter().cloned().chain(read_dirs()) {
+    let (keep, skipped) = trusted_add_dirs(opts);
+    for d in keep {
         c.arg("--add-dir").arg(d);
     }
     c.arg("--allowedTools").arg(claude_allowed_tools(cfg));
@@ -80,6 +111,7 @@ fn claude_session_flags(c: &mut Command, cfg: &Config, opts: &RunOpts, mcp: &std
     if let Some(m) = opts.model.as_ref().or(cfg.agent.model.as_ref()) {
         c.arg("--model").arg(m);
     }
+    skipped
 }
 
 /// Drop the environment a parent Claude Code session leaves behind (`CLAUDECODE`,
@@ -182,17 +214,19 @@ fn uuid_v4() -> String {
 }
 
 /// Build the provider command. Interactive runs resume the persistent session; headless runs
-/// (`task` set) start fresh with the task on stdin.
+/// (`task` set) start fresh with the task on stdin. The third value is the `--add-dir` folders
+/// left out as untrusted.
 pub fn build_command(
     cfg: &Config,
     task: Option<&str>,
     fresh: bool,
     opts: &RunOpts,
-) -> Result<(Command, Option<(PathBuf, String)>)> {
+) -> Result<(Command, SessionSave, Vec<String>)> {
     let mcp = write_mcp_config()?;
     let home = home_dir();
     let provider = cfg.agent.provider.as_str();
     let mut save: Option<(PathBuf, String)> = None;
+    let mut skipped = Vec::new();
     let once = task.is_some();
     let mut cmd = match provider {
         "claude" => {
@@ -204,7 +238,7 @@ pub fn build_command(
                     c.arg("--max-budget-usd")
                         .arg(format!("{}", cfg.agent.max_budget_usd_per_run));
                 }
-                claude_session_flags(&mut c, cfg, opts, &mcp);
+                skipped = claude_session_flags(&mut c, cfg, opts, &mcp);
             } else {
                 c.arg("--mcp-config").arg(&mcp).arg("--strict-mcp-config");
                 if let Some(m) = opts.model.as_ref().or(cfg.agent.model.as_ref()) {
@@ -276,7 +310,7 @@ pub fn build_command(
     clean_claude_env(&mut cmd);
     cmd.env("ITERM_ORCHESTRATOR_HOME", &home)
         .env("ITERM_ORCHESTRATOR_RUN", &opts.label);
-    Ok((cmd, save))
+    Ok((cmd, save, skipped))
 }
 
 fn json_str(s: &str) -> String {
@@ -285,7 +319,7 @@ fn json_str(s: &str) -> String {
 
 /// The interactive orchestrator agent in the foreground (persistent session).
 pub async fn interactive(cfg: &Config, fresh: bool) -> Result<String> {
-    let (mut cmd, save) = build_command(cfg, None, fresh, &RunOpts::default())?;
+    let (mut cmd, save, _) = build_command(cfg, None, fresh, &RunOpts::default())?;
     if let Some((path, id)) = &save {
         std::fs::write(path, id)?;
     }
@@ -307,7 +341,11 @@ pub async fn run_once(
     opts: &RunOpts,
 ) -> Result<String> {
     let _turn = RUN_LOCK.lock().await;
-    let (mut cmd, _) = build_command(cfg, Some(task), true, opts)?;
+    let (mut cmd, _, skipped) = build_command(cfg, Some(task), true, opts)?;
+    let task = format!(
+        "{task}{}",
+        crate::trust::skipped_note(&skipped).unwrap_or_default()
+    );
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -467,7 +505,6 @@ async fn start_remote_tab_inner<I: Iterm>(
         crate::project::safe_name(&opts.label),
         session_id
     ));
-    std::fs::write(&task_file, task)?;
     let name = format!(
         "iterm-orchestrator {} {}",
         opts.label,
@@ -488,7 +525,14 @@ async fn start_remote_tab_inner<I: Iterm>(
         },
         &session_id,
     ]);
-    claude_session_flags(&mut c, cfg, opts, &mcp);
+    let skipped = claude_session_flags(&mut c, cfg, opts, &mcp);
+    std::fs::write(
+        &task_file,
+        format!(
+            "{task}{}",
+            crate::trust::skipped_note(&skipped).unwrap_or_default()
+        ),
+    )?;
     c.arg("--").arg(&prompt);
     let mut parts = vec![
         "env".to_string(),
@@ -857,7 +901,7 @@ mod tests {
             label: "daily".into(),
             model: Some("claude-sonnet-5-5".into()),
         };
-        let (once, save) = build_command(&cfg, Some("hello"), true, &opts).unwrap();
+        let (once, save, skipped) = build_command(&cfg, Some("hello"), true, &opts).unwrap();
         let a = args(&once);
         assert!(a.contains(&"--mcp-config".to_string()) && a.contains(&"-p".to_string()));
         assert!(a.windows(2).any(|w| w == ["--model", "claude-sonnet-5-5"]));
@@ -868,10 +912,37 @@ mod tests {
                 "mcp__iterm-orchestrator,Read,Glob,Grep,Edit,Write"
             ]));
         assert!(a.windows(2).any(|w| w == ["--max-budget-usd", "5"]));
-        assert!(a.windows(2).any(|w| w == ["--add-dir", "/r/app"]));
+        // A missing folder is never passed (and is not reported as untrusted either).
+        assert!(!a.contains(&"/r/app".to_string()));
+        assert!(!skipped.contains(&"/r/app".to_string()));
+        // A trusted folder is passed; an untrusted repository is reported instead (#35).
+        let cfgdir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(cfgdir.path()).unwrap();
+        let (ok, bad) = (base.join("ok"), base.join("bad"));
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::create_dir_all(bad.join(".git")).unwrap();
+        let ok_s = ok.to_string_lossy().into_owned();
+        let bad_s = bad.to_string_lossy().into_owned();
+        std::fs::write(
+            base.join(".claude.json"),
+            serde_json::json!({"projects": {ok_s.clone(): {"hasTrustDialogAccepted": true}}})
+                .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &base);
+        let opts2 = RunOpts {
+            add_dirs: vec![ok_s.clone(), bad_s.clone()],
+            ..opts.clone()
+        };
+        let (cmd2, _, skipped2) = build_command(&cfg, Some("hello"), true, &opts2).unwrap();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let a2 = args(&cmd2);
+        assert!(a2.windows(2).any(|w| w == ["--add-dir", ok_s.as_str()]));
+        assert!(!a2.contains(&bad_s));
+        assert!(skipped2.contains(&bad_s));
         assert!(!a.contains(&"hello".to_string()), "the task goes on stdin");
         assert!(!a.contains(&"--session-id".to_string()) && save.is_none());
-        let (inter, save) = build_command(&cfg, None, true, &RunOpts::default()).unwrap();
+        let (inter, save, _) = build_command(&cfg, None, true, &RunOpts::default()).unwrap();
         assert!(args(&inter).contains(&"--session-id".to_string()));
         assert!(save.is_some());
         assert!(mcp_config_path().exists());
