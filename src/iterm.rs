@@ -45,6 +45,15 @@ pub trait Iterm: Send + Sync {
     fn is_running(&self) -> impl Future<Output = bool> + Send;
     /// Foreground process and cwd of a session.
     fn inspect(&self, s: &Session) -> impl Future<Output = TtyInfo> + Send;
+    /// Every session with its screen, in one round trip (issue #39: one `osascript` per poll,
+    /// not one per pane).
+    fn snapshot(&self) -> impl Future<Output = Result<Vec<(Session, String)>>> + Send;
+    /// Foreground process and cwd of every session, keyed by session id, in one pass (one `ps`
+    /// and one `lsof` for all panes).
+    fn inspect_all(
+        &self,
+        sessions: &[Session],
+    ) -> impl Future<Output = std::collections::HashMap<String, TtyInfo>> + Send;
 }
 
 /// Enter as a TUI reads it: a lone carriage return. `write_text(.., true)` sends it as a
@@ -119,6 +128,7 @@ const FIELD_SEP: &str = "\u{1f}";
 const ROW_SEP: &str = "\u{1e}";
 
 async fn osascript(script: &str) -> Result<String> {
+    crate::throttle::spawn_slot().await;
     let out = Command::new("osascript")
         .arg("-e")
         .arg(script)
@@ -195,6 +205,23 @@ pub fn parse_session_listing(raw: &str) -> Vec<Session> {
         .collect()
 }
 
+/// `parse_session_listing` rows with an eighth field, the screen. The screen is the rest of the
+/// row, so a stray field separator in it stays part of the screen.
+pub fn parse_snapshot(raw: &str) -> Vec<(Session, String)> {
+    raw.split(ROW_SEP)
+        .filter(|r| !r.trim().is_empty())
+        .filter_map(|row| {
+            let f: Vec<&str> = row.splitn(8, FIELD_SEP).collect();
+            if f.len() < 8 {
+                return None;
+            }
+            let head = f[..7].join(FIELD_SEP);
+            let session = parse_session_listing(&head).into_iter().next()?;
+            Some((session, f[7].to_string()))
+        })
+        .collect()
+}
+
 /// One `write text` of an AppleScript string expression, with no newline of its own.
 async fn write_keys(id: &str, literal: &str) -> Result<()> {
     let script = format!(
@@ -238,6 +265,43 @@ end tell"#.to_string();
             find_session_prelude(id)
         );
         osascript(&script).await
+    }
+
+    async fn snapshot(&self) -> Result<Vec<(Session, String)>> {
+        let script = r#"tell application "iTerm2"
+set fs to ASCII character 31
+set rs to ASCII character 30
+set out to ""
+set wi to 0
+repeat with w in windows
+  set wi to wi + 1
+  set ti to 0
+  repeat with t in tabs of w
+    set ti to ti + 1
+    repeat with s in sessions of t
+      set out to out & wi & fs & ti & fs & (unique id of s) & fs & (name of s) & fs & (tty of s) & fs & (is processing of s) & fs & (is at shell prompt of s) & fs & (contents of s) & rs
+    end repeat
+  end repeat
+end repeat
+return out
+end tell"#;
+        let raw = osascript(script).await?;
+        Ok(parse_snapshot(&raw))
+    }
+
+    async fn inspect_all(
+        &self,
+        sessions: &[Session],
+    ) -> std::collections::HashMap<String, TtyInfo> {
+        let ttys: Vec<String> = sessions.iter().map(|s| s.tty.clone()).collect();
+        let by_tty = inspect_ttys(&ttys).await;
+        sessions
+            .iter()
+            .filter_map(|s| {
+                let info = by_tty.get(s.tty.trim_start_matches("/dev/"))?;
+                Some((s.id.clone(), info.clone()))
+            })
+            .collect()
     }
 
     async fn write_text(&self, id: &str, text: &str, newline: bool) -> Result<()> {
@@ -292,6 +356,7 @@ end tell"#,
     }
 
     async fn is_running(&self) -> bool {
+        crate::throttle::spawn_slot().await;
         let out = Command::new("pgrep")
             .args(["-x", "iTerm2"])
             .stdin(Stdio::null())
@@ -369,51 +434,102 @@ pub fn parse_etime(s: &str) -> Option<i64> {
 }
 
 pub async fn inspect_tty(tty: &str) -> TtyInfo {
-    let short = tty.trim_start_matches("/dev/");
-    let ps = Command::new("ps")
-        .args(["-t", short, "-o", "pid=,stat=,etime=,command="])
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    let Ok(ps) = ps else {
-        return TtyInfo::default();
-    };
-    let text = String::from_utf8_lossy(&ps.stdout);
-    // Prefer the foreground process group member (stat contains '+'), else the last process.
-    let mut chosen: Option<(u32, String, Option<i64>)> = None;
-    for line in text.lines() {
+    let short = tty.trim_start_matches("/dev/").to_string();
+    inspect_ttys(std::slice::from_ref(&short))
+        .await
+        .remove(&short)
+        .unwrap_or_default()
+}
+
+/// The foreground process of each tty in `want` (bare names, `ttys001`), from one
+/// `ps -axo pid=,tty=,stat=,etime=,command=` listing: the last process whose stat holds `+`
+/// (foreground process group), else the first process on the tty.
+pub fn choose_foreground(
+    ps: &str,
+    want: &std::collections::HashSet<String>,
+) -> std::collections::HashMap<String, (u32, String, Option<i64>)> {
+    let mut chosen: std::collections::HashMap<String, (u32, String, Option<i64>)> =
+        Default::default();
+    for line in ps.lines() {
         let mut parts = line.split_whitespace();
-        let pid = parts.next().and_then(|p| p.parse::<u32>().ok());
+        let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let tty = parts.next().unwrap_or("").trim_start_matches("/dev/");
+        if !want.contains(tty) {
+            continue;
+        }
         let stat = parts.next().unwrap_or("");
         let etime = parts.next().and_then(parse_etime);
         let cmd = parts.collect::<Vec<_>>().join(" ");
-        if let Some(pid) = pid {
-            if stat.contains('+') || chosen.is_none() {
-                chosen = Some((pid, cmd, etime));
-            }
+        if stat.contains('+') || !chosen.contains_key(tty) {
+            chosen.insert(tty.to_string(), (pid, cmd, etime));
         }
     }
-    let Some((pid, command, etime)) = chosen else {
-        return TtyInfo::default();
-    };
-    let cwd = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+    chosen
+}
+
+/// `lsof -Fpn` output (`p<pid>` then `n<path>` lines) as pid -> cwd.
+pub fn parse_lsof_cwds(out: &str) -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut pid: Option<u32> = None;
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.trim().parse().ok();
+        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
+            map.entry(p).or_insert_with(|| n.to_string());
+        }
+    }
+    map
+}
+
+/// Foreground process and cwd of many ttys at once: one `ps` and one `lsof` whatever the number
+/// of panes (issue #39). Keyed by bare tty name.
+pub async fn inspect_ttys(ttys: &[String]) -> std::collections::HashMap<String, TtyInfo> {
+    let want: std::collections::HashSet<String> = ttys
+        .iter()
+        .map(|t| t.trim_start_matches("/dev/").to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if want.is_empty() {
+        return Default::default();
+    }
+    crate::throttle::spawn_slot().await;
+    let Ok(ps) = Command::new("ps")
+        .args(["-axo", "pid=,tty=,stat=,etime=,command="])
         .stdin(Stdio::null())
         .output()
         .await
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .find(|l| l.starts_with('n'))
-                .map(|l| l[1..].to_string())
-        });
-    TtyInfo {
-        pid: Some(pid),
-        command,
-        cwd,
-        started: etime.map(|e| chrono::Utc::now() - chrono::Duration::seconds(e)),
-    }
+    else {
+        return Default::default();
+    };
+    let chosen = choose_foreground(&String::from_utf8_lossy(&ps.stdout), &want);
+    let pids: Vec<String> = chosen.values().map(|(pid, _, _)| pid.to_string()).collect();
+    let cwds = if pids.is_empty() {
+        Default::default()
+    } else {
+        crate::throttle::spawn_slot().await;
+        Command::new("lsof")
+            .args(["-a", "-p", &pids.join(","), "-d", "cwd", "-Fpn"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map(|o| parse_lsof_cwds(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    };
+    let now = chrono::Utc::now();
+    chosen
+        .into_iter()
+        .map(|(tty, (pid, command, etime))| {
+            let info = TtyInfo {
+                pid: Some(pid),
+                command,
+                cwd: cwds.get(&pid).cloned(),
+                started: etime.map(|e| now - chrono::Duration::seconds(e)),
+            };
+            (tty, info)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -448,6 +564,42 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("You {arg}"));
         assert!(!path.exists(), "launcher removes itself");
+    }
+
+    #[test]
+    fn parses_a_one_shot_snapshot() {
+        let raw = format!(
+            "1{f}1{f}A{f}a (claude){f}/dev/ttys001{f}true{f}false{f}line1\nline2{r}1{f}2{f}B{f}zsh{f}/dev/ttys002{f}false{f}true{f}odd{f}screen{r}",
+            f = FIELD_SEP,
+            r = ROW_SEP
+        );
+        let s = parse_snapshot(&raw);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].0.id, "A");
+        assert_eq!(s[0].1, "line1\nline2");
+        assert_eq!(s[1].0.tty, "/dev/ttys002");
+        assert_eq!(s[1].1, format!("odd{}screen", FIELD_SEP));
+    }
+
+    #[test]
+    fn chooses_the_foreground_process_per_tty_from_one_ps() {
+        let ps = "  10 ttys001  Ss   01:00:00 -zsh\n  11 ttys001  S+   59:00 claude --resume x\n  20 ttys002  Ss+  05:00 -zsh\n  30 ??       S    1-00:00:00 launchd\n  40 ttys009  S+   00:01 vim\n";
+        let want: std::collections::HashSet<String> =
+            ["ttys001".to_string(), "ttys002".to_string()].into();
+        let c = choose_foreground(ps, &want);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c["ttys001"].0, 11);
+        assert_eq!(c["ttys001"].1, "claude --resume x");
+        assert_eq!(c["ttys001"].2, Some(59 * 60));
+        assert_eq!(c["ttys002"].0, 20);
+    }
+
+    #[test]
+    fn parses_batched_lsof_cwds() {
+        let out = "p11\nfcwd\nn/Users/x/repo\np20\nfcwd\nn/Users/x\n";
+        let m = parse_lsof_cwds(out);
+        assert_eq!(m[&11], "/Users/x/repo");
+        assert_eq!(m[&20], "/Users/x");
     }
 
     #[test]
@@ -632,6 +784,29 @@ impl Iterm for FakeIterm {
     async fn is_running(&self) -> bool {
         self.path().exists()
     }
+    async fn snapshot(&self) -> Result<Vec<(Session, String)>> {
+        let screens: std::collections::HashMap<String, String> =
+            self.load()?.into_iter().map(|f| (f.id, f.screen)).collect();
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .map(|s| {
+                let screen = screens.get(&s.id).cloned().unwrap_or_default();
+                (s, screen)
+            })
+            .collect())
+    }
+    async fn inspect_all(
+        &self,
+        sessions: &[Session],
+    ) -> std::collections::HashMap<String, TtyInfo> {
+        let mut out = std::collections::HashMap::new();
+        for s in sessions {
+            out.insert(s.id.clone(), self.inspect(s).await);
+        }
+        out
+    }
     async fn inspect(&self, s: &Session) -> TtyInfo {
         let f = self
             .load()
@@ -700,6 +875,15 @@ impl Iterm for Backend {
     }
     async fn inspect(&self, s: &Session) -> TtyInfo {
         delegate!(self, b => b.inspect(s).await)
+    }
+    async fn snapshot(&self) -> Result<Vec<(Session, String)>> {
+        delegate!(self, b => b.snapshot().await)
+    }
+    async fn inspect_all(
+        &self,
+        sessions: &[Session],
+    ) -> std::collections::HashMap<String, TtyInfo> {
+        delegate!(self, b => b.inspect_all(sessions).await)
     }
 }
 

@@ -74,6 +74,7 @@ fn line_mentions_only(line: &str, url: &str) -> bool {
 }
 
 async fn gh(args: &[&str]) -> Result<String> {
+    crate::throttle::spawn_slot().await;
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         Command::new("gh").args(args).stdin(Stdio::null()).output(),

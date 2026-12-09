@@ -135,9 +135,15 @@ pub struct ServerConfig {
     pub token: String,
 }
 
+/// Floor on the pane poll interval, whatever the config says (issue #39: a 3 s poll spawned
+/// ~2 GUI `osascript` processes a second and WindowServer died after 41 h of it).
+pub const MIN_POLL_SECS: u64 = 30;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WatcherConfig {
+    /// Seconds between pane polls (default 60, floor [`MIN_POLL_SECS`]). Hooks carry agent
+    /// state as it happens; the poll only catches what hooks can't see.
     pub poll_secs: u64,
     pub tail_lines: usize,
     pub stall_secs: u64,
@@ -329,11 +335,11 @@ impl Default for ServerConfig {
 impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
-            poll_secs: 3,
+            poll_secs: 60,
             tail_lines: 80,
             stall_secs: 600,
             low_entropy_threshold: 2.0,
-            low_entropy_polls: 100,
+            low_entropy_polls: 5,
             waiting_patterns: vec![
                 r"(?i)\(y/n\)".into(),
                 r"(?i)\[y/n\]".into(),

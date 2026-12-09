@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 async fn gh(args: &[&str], stdin: Option<&str>) -> Result<String> {
+    crate::throttle::spawn_slot().await;
     let mut child = Command::new("gh")
         .args(args)
         .stdin(if stdin.is_some() {

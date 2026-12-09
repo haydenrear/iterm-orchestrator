@@ -24,6 +24,7 @@ pub fn log_restart(target: &str, reason: &str, report: &[String]) {
 }
 
 pub async fn docker_ok(timeout_secs: u64) -> bool {
+    crate::throttle::spawn_slot().await;
     let fut = Command::new("docker")
         .args(["info", "--format", "{{.ServerVersion}}"])
         .stdin(Stdio::null())

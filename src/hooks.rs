@@ -207,8 +207,131 @@ impl JsonEnd {
     }
 }
 
+/// One process by pid, for the hook's ancestor walk. On macOS it is read in-process (libproc +
+/// `KERN_PROCARGS2`), so a hook spawns nothing: hooks run on every agent tool call, and a `ps`
+/// per call was a large share of the subprocess churn behind issue #39. Elsewhere (the Linux
+/// test container) one `ps` serves the whole walk.
+pub fn proc_lookup() -> impl Fn(u32) -> Option<ProcInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::proc_info
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let table = ps_table();
+        move |pid| table.get(&pid).cloned()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::ProcInfo;
+    use std::mem;
+
+    /// `NODEV`: the process has no controlling terminal.
+    const NODEV: u32 = u32::MAX;
+
+    pub fn proc_info(pid: u32) -> Option<ProcInfo> {
+        let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+        let size = mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` is a properly sized, writable proc_bsdinfo.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        if n != size {
+            return None;
+        }
+        let tty = if info.e_tdev == NODEV {
+            "??".to_string()
+        } else {
+            tty_name(info.e_tdev as libc::dev_t).unwrap_or_else(|| "??".into())
+        };
+        let foreground = info.e_tdev != NODEV && info.e_tpgid != 0 && info.pbi_pgid == info.e_tpgid;
+        let command = argv0(pid).unwrap_or_else(|| {
+            let c = &info.pbi_comm;
+            let bytes: Vec<u8> = c
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as u8)
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        Some(ProcInfo {
+            ppid: info.pbi_ppid,
+            tty,
+            stat: if foreground {
+                "+".into()
+            } else {
+                String::new()
+            },
+            command,
+        })
+    }
+
+    fn tty_name(dev: libc::dev_t) -> Option<String> {
+        // SAFETY: devname returns a pointer to a static buffer or null.
+        let p = unsafe { libc::devname(dev, libc::S_IFCHR) };
+        if p.is_null() {
+            return None;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(p) };
+        Some(s.to_string_lossy().into_owned())
+    }
+
+    /// The process's argv[0] (`ps -o command=`'s first word), from `KERN_PROCARGS2`:
+    /// `argc` (i32), the exec path, NUL padding, then argv.
+    fn argv0(pid: u32) -> Option<String> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut size = buf.len();
+            // SAFETY: buf is writable for `size` bytes.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                return parse_procargs(&buf[..size]);
+            }
+            let grow = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM)
+                && buf.len() < 4 * 1024 * 1024;
+            if !grow {
+                return None;
+            }
+            let len = buf.len() * 4;
+            buf.resize(len, 0);
+        }
+    }
+
+    pub(super) fn parse_procargs(buf: &[u8]) -> Option<String> {
+        let rest = buf.get(4..)?;
+        let mut i = rest.iter().position(|&b| b == 0)?;
+        while i < rest.len() && rest[i] == 0 {
+            i += 1;
+        }
+        let end = rest[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(rest.len(), |p| i + p);
+        (end > i).then(|| String::from_utf8_lossy(&rest[i..end]).into_owned())
+    }
+}
+
 /// The process table, from one `ps` (a hook runs on every tool call; one spawn, not one per
 /// ancestor).
+#[cfg_attr(target_os = "macos", allow(dead_code))] // tests compare against it
 pub fn ps_table() -> std::collections::HashMap<u32, ProcInfo> {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,tty=,stat=,command="])
@@ -651,6 +774,39 @@ mod tests {
         let me = ps_table().remove(&std::process::id()).unwrap();
         assert_eq!(me.ppid, std::os::unix::process::parent_id());
         assert!(!me.stat.is_empty() && !me.command.is_empty());
+    }
+
+    /// The in-process lookup agrees with `ps` on every ancestor of this test process: parent,
+    /// tty, foreground flag and argv[0] (what `find_agent` matches on).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_process_lookup_matches_ps_for_the_ancestor_chain() {
+        let table = ps_table();
+        let lookup = proc_lookup();
+        let mut pid = std::process::id();
+        let mut seen = 0;
+        while pid > 1 && seen < 10 {
+            let (Some(ps), Some(me)) = (table.get(&pid), lookup(pid)) else {
+                break;
+            };
+            assert_eq!(me.ppid, ps.ppid, "ppid of {pid}");
+            assert_eq!(me.tty, ps.tty, "tty of {pid}");
+            assert_eq!(me.stat.contains('+'), ps.stat.contains('+'), "fg of {pid}");
+            let argv0 = |c: &str| c.split_whitespace().next().unwrap_or("").to_string();
+            assert_eq!(argv0(&me.command), argv0(&ps.command), "argv0 of {pid}");
+            seen += 1;
+            pid = me.ppid;
+        }
+        assert!(seen >= 2, "walked {seen} ancestors");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_procargs2() {
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/opt/bin/node\0\0\0\0claude\0--resume\0x\0");
+        assert_eq!(macos::parse_procargs(&buf).as_deref(), Some("claude"));
+        assert_eq!(macos::parse_procargs(&[0, 0]), None);
     }
 
     #[test]

@@ -33,6 +33,7 @@ impl GitInfo {
 }
 
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
+    crate::throttle::spawn_slot().await;
     let fut = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -108,6 +109,7 @@ pub fn parse_github_remote(url: &str) -> Option<(String, String)> {
 
 /// The numeric GitHub repository id, via `gh api`. `None` offline or without `gh`.
 pub async fn github_repo_id(owner: &str, name: &str) -> Option<u64> {
+    crate::throttle::spawn_slot().await;
     let fut = Command::new("gh")
         .args(["api", &format!("repos/{owner}/{name}"), "--jq", ".id"])
         .stdin(Stdio::null())
@@ -801,6 +803,7 @@ pub async fn add_worktree(root: &str, branch: &str, pr: Option<u64>) -> Result<S
 }
 
 async fn run_git(dir: &str, args: &[&str]) -> Result<()> {
+    crate::throttle::spawn_slot().await;
     let out = tokio::time::timeout(
         Duration::from_secs(60),
         Command::new("git")

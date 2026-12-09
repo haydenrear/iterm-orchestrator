@@ -90,6 +90,7 @@ fn applescript_str(s: &str) -> String {
 }
 
 async fn osascript(script: &str) -> Result<()> {
+    crate::throttle::spawn_slot().await;
     let out = Command::new("osascript")
         .arg("-e")
         .arg(script)

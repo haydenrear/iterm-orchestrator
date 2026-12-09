@@ -81,6 +81,7 @@ pub(crate) fn homes_from(default: PathBuf, dirs: &[String], running: Vec<PathBuf
 /// Homes of running Codex processes, from their executables
 /// (`<home>/packages/app-server-daemon/.../bin/codex app-server`). One `ps`, no environment reads.
 fn running_homes() -> Vec<PathBuf> {
+    crate::throttle::spawn_slot_blocking();
     std::process::Command::new("ps")
         .args(["-axo", "command="])
         .output()
