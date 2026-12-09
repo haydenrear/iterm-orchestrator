@@ -1016,7 +1016,11 @@ fn urlencode(s: &str) -> String {
 }
 
 async fn daemon(cfg: Config) -> Result<()> {
-    throttle::enable();
+    // The spawn cap protects WindowServer from the real iTerm2 backend (#39). The fake backend
+    // (the container test graph) has no GUI to protect and its nodes wait seconds, not minutes.
+    if std::env::var("ITERM_ORCHESTRATOR_ITERM").as_deref() != Ok("fake") {
+        throttle::enable();
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

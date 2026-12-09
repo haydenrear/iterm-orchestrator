@@ -82,6 +82,11 @@ pub(crate) fn homes_from(default: PathBuf, dirs: &[String], running: Vec<PathBuf
 /// (`<home>/packages/app-server-daemon/.../bin/codex app-server`). One `ps`, no environment reads.
 fn running_homes() -> Vec<PathBuf> {
     crate::throttle::spawn_slot_blocking();
+    running_homes_now()
+}
+
+/// [`running_homes`] without taking a spawn slot: the caller already has one.
+fn running_homes_now() -> Vec<PathBuf> {
     std::process::Command::new("ps")
         .args(["-axo", "command="])
         .output()
@@ -608,6 +613,9 @@ pub struct Tracker {
     tabs: HashMap<String, Tab>,
     /// Homes of running Codex processes, found when a tab last appeared or changed cwd.
     running: Vec<PathBuf>,
+    /// A tab appeared or changed cwd: refresh `running` at the next `threads` that gets a free
+    /// spawn slot. `sync` runs under the registry write lock, so it never waits for one (#40).
+    running_stale: bool,
     index: HashMap<PathBuf, HomeIndex>,
     /// State db opens and rollout scans, for tests and debugging.
     reads: usize,
@@ -673,6 +681,10 @@ impl Tracker {
             if tab.home.is_none() && !self.bindings.contains_key(pane) {
                 tab.home = home_above(&tab.cwd);
             }
+        }
+        if self.running_stale && crate::throttle::try_spawn_slot() {
+            self.running = running_homes_now();
+            self.running_stale = false;
         }
         let homes = self.live_homes();
         self.index.retain(|h, _| homes.contains(h));
@@ -744,7 +756,7 @@ impl Tracker {
             },
         );
         if !self.no_ps && !self.pinned {
-            self.running = running_homes();
+            self.running_stale = true;
         }
         self.refreshed = None;
     }

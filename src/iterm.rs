@@ -279,7 +279,13 @@ repeat with w in windows
   repeat with t in tabs of w
     set ti to ti + 1
     repeat with s in sessions of t
-      set out to out & wi & fs & ti & fs & (unique id of s) & fs & (name of s) & fs & (tty of s) & fs & (is processing of s) & fs & (is at shell prompt of s) & fs & (contents of s) & rs
+      try
+        set sc to ""
+        try
+          set sc to (contents of s)
+        end try
+        set out to out & wi & fs & ti & fs & (unique id of s) & fs & (name of s) & fs & (tty of s) & fs & (is processing of s) & fs & (is at shell prompt of s) & fs & sc & rs
+      end try
     end repeat
   end repeat
 end repeat

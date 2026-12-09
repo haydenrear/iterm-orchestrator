@@ -49,12 +49,39 @@ pub async fn spawn_slot() {
     }
 }
 
-/// [`spawn_slot`] for synchronous callers.
+/// [`spawn_slot`] for synchronous callers. Never call it while holding a lock other tasks wait
+/// on (use [`try_spawn_slot`] there). On a multi-thread tokio worker the wait goes through
+/// `block_in_place`, so the runtime moves its other tasks off this thread instead of stalling.
 pub fn spawn_slot_blocking() {
     let wait = take();
-    if !wait.is_zero() {
+    if wait.is_zero() {
+        return;
+    }
+    let on_worker = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if on_worker {
+        tokio::task::block_in_place(|| std::thread::sleep(wait));
+    } else {
         std::thread::sleep(wait);
     }
+}
+
+/// Take a slot only if one is free right now; never waits. For callers that hold a lock and
+/// can retry later.
+pub fn try_spawn_slot() -> bool {
+    if !ON.load(Ordering::Relaxed) {
+        return true;
+    }
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    try_reserve(&mut next, Instant::now(), MIN_GAP)
+}
+
+fn try_reserve(next: &mut Option<Instant>, now: Instant, gap: Duration) -> bool {
+    if next.is_some_and(|t| t > now) {
+        return false;
+    }
+    *next = Some(now + gap);
+    true
 }
 
 #[cfg(test)]
@@ -73,6 +100,33 @@ mod tests {
         // A caller after the queue drained goes at once.
         let later = t0 + 10 * gap;
         assert_eq!(reserve(&mut next, later, gap), Duration::ZERO);
+    }
+
+    #[test]
+    fn try_reserve_never_waits_and_respects_the_queue() {
+        let gap = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut next = None;
+        assert!(try_reserve(&mut next, t0, gap));
+        // The slot is taken: a try in the same second fails and does not extend the queue.
+        assert!(!try_reserve(&mut next, t0, gap));
+        assert_eq!(next, Some(t0 + gap));
+        // A queued blocking caller pushes it further out.
+        assert_eq!(reserve(&mut next, t0, gap), gap);
+        assert!(!try_reserve(&mut next, t0 + gap, gap));
+        assert!(try_reserve(&mut next, t0 + 2 * gap, gap));
+    }
+
+    #[test]
+    fn blocking_slot_inside_a_multi_thread_runtime_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::spawn(async { spawn_slot_blocking() }).await.unwrap();
+        });
     }
 
     #[test]

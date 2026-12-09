@@ -169,7 +169,7 @@ impl Classifier {
             waiting: compile(&cfg.waiting_patterns),
             completion: compile(&cfg.completion_patterns),
             low_entropy_threshold: cfg.low_entropy_threshold,
-            low_entropy_polls: cfg.low_entropy_polls,
+            low_entropy_polls: cfg.low_entropy_window_polls(),
             stall_secs: cfg.stall_secs as i64,
         }
     }
@@ -448,6 +448,29 @@ mod tests {
     }
 
     #[test]
+    fn loop_window_is_time_based_for_legacy_configs() {
+        // A pre-#39 config pins a 3 s poll and 100 polls. Under the 30 s floor the loop must
+        // still fire after about 300 s, not 100 x 30 s.
+        let legacy = WatcherConfig {
+            poll_secs: 3,
+            low_entropy_polls: 100,
+            ..WatcherConfig::default()
+        };
+        assert_eq!(legacy.effective_poll_secs(), crate::config::MIN_POLL_SECS);
+        let polls = legacy.low_entropy_window_polls();
+        assert_eq!(polls, 10);
+        assert!(polls as u64 * legacy.effective_poll_secs() <= 300);
+        assert_eq!(Classifier::new(&legacy).low_entropy_polls, 10);
+        // The default (60 s poll) gives 5 polls; a window shorter than a poll gives 1.
+        assert_eq!(WatcherConfig::default().low_entropy_window_polls(), 5);
+        let tiny = WatcherConfig {
+            low_entropy_secs: 1,
+            ..WatcherConfig::default()
+        };
+        assert_eq!(tiny.low_entropy_window_polls(), 1);
+    }
+
+    #[test]
     fn low_entropy_loop_after_streak() {
         let cfg = WatcherConfig::default();
         let c = Classifier::new(&cfg);
@@ -455,7 +478,7 @@ mod tests {
         let mut p = PaneHistory::new(&session(), now);
         p.provider = Provider::Claude;
         let frames = ["⠋", "⠙", "⠹", "⠸"];
-        for i in 0..cfg.low_entropy_polls + 2 {
+        for i in 0..cfg.low_entropy_window_polls() + 2 {
             let screen = format!(
                 "● Bash(cargo build)\n{} Thinking… ({}s · ↓ {} tokens)\n",
                 frames[i as usize % 4],

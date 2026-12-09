@@ -903,7 +903,7 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 
     pub async fn run(self) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(
-            self.cfg.watcher.poll_secs.max(crate::config::MIN_POLL_SECS),
+            self.cfg.watcher.effective_poll_secs(),
         ));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

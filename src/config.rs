@@ -148,7 +148,13 @@ pub struct WatcherConfig {
     pub tail_lines: usize,
     pub stall_secs: u64,
     pub low_entropy_threshold: f64,
+    /// Deprecated and ignored: the loop window is [`low_entropy_secs`](Self::low_entropy_secs).
+    /// Older configs pin `low_entropy_polls = 100` for a 3 s poll; under the 30 s floor that
+    /// would stretch loop detection to 50 min.
     pub low_entropy_polls: u32,
+    /// How long a pane must show only low-entropy output (spinners, counters) before it is a
+    /// loop. Converted to polls with the effective poll interval (default 300 s).
+    pub low_entropy_secs: u64,
     pub waiting_patterns: Vec<String>,
     pub completion_patterns: Vec<String>,
 }
@@ -332,6 +338,27 @@ impl Default for ServerConfig {
     }
 }
 
+impl WatcherConfig {
+    /// The poll interval actually used: `poll_secs`, never below [`MIN_POLL_SECS`] against the
+    /// real iTerm2. The fake backend (`ITERM_ORCHESTRATOR_ITERM=fake`, the container test graph)
+    /// spawns no `osascript`, so it keeps its configured interval (at least 1 s).
+    pub fn effective_poll_secs(&self) -> u64 {
+        let floor = if std::env::var("ITERM_ORCHESTRATOR_ITERM").as_deref() == Ok("fake") {
+            1
+        } else {
+            MIN_POLL_SECS
+        };
+        self.poll_secs.max(floor)
+    }
+
+    /// Consecutive low-entropy polls that make a loop: `low_entropy_secs` over the effective
+    /// poll interval, rounded up, at least 1.
+    pub fn low_entropy_window_polls(&self) -> u32 {
+        let poll = self.effective_poll_secs();
+        (self.low_entropy_secs.div_ceil(poll)).clamp(1, u32::MAX as u64) as u32
+    }
+}
+
 impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
@@ -340,6 +367,7 @@ impl Default for WatcherConfig {
             stall_secs: 600,
             low_entropy_threshold: 2.0,
             low_entropy_polls: 5,
+            low_entropy_secs: 300,
             waiting_patterns: vec![
                 r"(?i)\(y/n\)".into(),
                 r"(?i)\[y/n\]".into(),
