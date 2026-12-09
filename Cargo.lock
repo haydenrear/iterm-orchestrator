@@ -758,6 +758,7 @@ dependencies = [
  "clap",
  "dirs",
  "humantime",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",

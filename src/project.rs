@@ -33,6 +33,7 @@ impl GitInfo {
 }
 
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
+    crate::throttle::spawn_slot().await;
     let fut = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -52,15 +53,57 @@ async fn git(dir: &str, args: &[&str]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-pub async fn git_info(cwd: &str) -> Option<GitInfo> {
-    let toplevel = git(cwd, &["rev-parse", "--show-toplevel"]).await?;
-    let common = git(
+/// Toplevel, common dir and branch in one `git rev-parse` (each spawn costs a throttle slot,
+/// #39). An unborn branch makes `--abbrev-ref HEAD` fail the whole call: fall back to the two
+/// path queries alone.
+async fn rev_parse(cwd: &str) -> Option<(String, Option<String>, Option<String>)> {
+    if let Some(out) = git(
         cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--abbrev-ref",
+            "HEAD",
+        ],
     )
     .await
-    .unwrap_or_else(|| format!("{toplevel}/.git"));
-    let common = PathBuf::from(common);
+    {
+        if let Some(r) = parse_rev_parse(&out) {
+            return Some(r);
+        }
+    }
+    let out = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ],
+    )
+    .await?;
+    let mut it = out.lines();
+    let toplevel = it.next()?.to_string();
+    Some((toplevel, it.next().map(str::to_string), None))
+}
+
+fn parse_rev_parse(out: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let lines: Vec<&str> = out.lines().collect();
+    match lines.as_slice() {
+        [top, common, branch] => Some((
+            top.to_string(),
+            Some(common.to_string()),
+            Some(branch.to_string()),
+        )),
+        _ => None,
+    }
+}
+
+pub async fn git_info(cwd: &str) -> Option<GitInfo> {
+    let (toplevel, common, branch) = rev_parse(cwd).await?;
+    let common = PathBuf::from(common.unwrap_or_else(|| format!("{toplevel}/.git")));
     let main_root = if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
         common
             .parent()
@@ -69,9 +112,7 @@ pub async fn git_info(cwd: &str) -> Option<GitInfo> {
     } else {
         common.to_string_lossy().into_owned()
     };
-    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .filter(|b| b != "HEAD");
+    let branch = branch.filter(|b| b != "HEAD");
     let remote = git(cwd, &["remote", "get-url", "origin"]).await;
     Some(GitInfo {
         toplevel: canon(&toplevel),
@@ -108,6 +149,7 @@ pub fn parse_github_remote(url: &str) -> Option<(String, String)> {
 
 /// The numeric GitHub repository id, via `gh api`. `None` offline or without `gh`.
 pub async fn github_repo_id(owner: &str, name: &str) -> Option<u64> {
+    crate::throttle::spawn_slot().await;
     let fut = Command::new("gh")
         .args(["api", &format!("repos/{owner}/{name}"), "--jq", ".id"])
         .stdin(Stdio::null())
@@ -801,6 +843,7 @@ pub async fn add_worktree(root: &str, branch: &str, pr: Option<u64>) -> Result<S
 }
 
 async fn run_git(dir: &str, args: &[&str]) -> Result<()> {
+    crate::throttle::spawn_slot().await;
     let out = tokio::time::timeout(
         Duration::from_secs(60),
         Command::new("git")
@@ -828,6 +871,60 @@ async fn run_git(dir: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh_git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn git_info_from_one_rev_parse_covers_worktrees_and_unborn_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        sh_git(&main, &["init", "-q"]);
+        // Unborn branch: `--abbrev-ref HEAD` fails, the fallback still finds the repository.
+        let unborn = git_info(main.to_str().unwrap()).await.unwrap();
+        assert_eq!(unborn.toplevel, canon(main.to_str().unwrap()));
+        assert_eq!(unborn.main_root, unborn.toplevel);
+        assert_eq!(unborn.branch, None);
+        sh_git(&main, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        sh_git(
+            &main,
+            &["remote", "add", "origin", "git@github.com:o/r.git"],
+        );
+        let info = git_info(main.to_str().unwrap()).await.unwrap();
+        assert_eq!(info.branch.as_deref(), Some("main"));
+        assert_eq!(info.remote.as_deref(), Some("git@github.com:o/r.git"));
+        assert!(!info.is_linked_worktree());
+        let wt = tmp.path().join("wt");
+        sh_git(
+            &main,
+            &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+        );
+        let linked = git_info(wt.to_str().unwrap()).await.unwrap();
+        assert_eq!(linked.toplevel, canon(wt.to_str().unwrap()));
+        assert_eq!(linked.main_root, info.toplevel);
+        assert_eq!(linked.branch.as_deref(), Some("feat"));
+        assert!(linked.is_linked_worktree());
+        // Outside any repository.
+        assert!(git_info(tmp.path().to_str().unwrap()).await.is_none());
+    }
 
     #[test]
     fn parses_github_remotes() {

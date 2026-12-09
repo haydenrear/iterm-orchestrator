@@ -22,6 +22,7 @@ mod server;
 mod session;
 mod snapshot;
 mod state;
+mod throttle;
 mod trust;
 mod watcher;
 
@@ -303,12 +304,11 @@ async fn hook_relay(provider: &str) -> Result<()> {
     let pane = std::env::var("ITERM_SESSION_ID").unwrap_or_default();
     // Which agent fired this, and is it the tab's own (its terminal's foreground job)? A child
     // `claude -p` inherits ITERM_SESSION_ID but not the terminal.
-    let procs = hooks::ps_table();
-    let agent = hooks::find_agent(std::process::id(), provider, |pid| procs.get(&pid).cloned())
-        .map(|mut a| {
-            a.multiplexed = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
-            a
-        });
+    let lookup = hooks::proc_lookup();
+    let agent = hooks::find_agent(std::process::id(), provider, lookup).map(|mut a| {
+        a.multiplexed = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
+        a
+    });
     let body = serde_json::json!({ "provider": provider, "pane": pane, "agent": agent, "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or(serde_json::Value::String(payload)) });
     let Ok(http) = reqwest::Client::builder().timeout(HOOK_HTTP_BUDGET).build() else {
         return Ok(());
@@ -1016,6 +1016,11 @@ fn urlencode(s: &str) -> String {
 }
 
 async fn daemon(cfg: Config) -> Result<()> {
+    // The spawn cap protects WindowServer from the real iTerm2 backend (#39). The fake backend
+    // (the container test graph) has no GUI to protect and its nodes wait seconds, not minutes.
+    if std::env::var("ITERM_ORCHESTRATOR_ITERM").as_deref() != Ok("fake") {
+        throttle::enable();
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

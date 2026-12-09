@@ -6,9 +6,10 @@ port = 47621
 token = "generated-on-first-run"
 
 [watcher]
-poll_secs = 3
+poll_secs = 60               # floor 30 (issue #39)
 tail_lines = 80
 stall_secs = 600
+low_entropy_secs = 300       # spinner-only output this long is a loop
 
 [policy]
 user_quiet_secs = 120        # never type into a pane the user touched this recently

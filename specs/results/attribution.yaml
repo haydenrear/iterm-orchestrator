@@ -434,6 +434,22 @@ catch:
     could_not_have_caught: "the container graph's fake agent never runs real Claude Code, so there is no trust dialog there; cargo tests do not read the real ~/.claude.json. A read-only probe against the host config on 2026-12-02 kept 31 and skipped 4, the incident folder among them"
     skill_change: none
 
+  - id: ITO-DF-39
+    summary: "The daemon spawned subprocesses far faster than its work needs: a 3 s pane poll ran pgrep + one osascript listing + one osascript, one ps and one lsof per pane (~14 spawns/s with 13 panes), and every agent hook ran a ps."
+    anchor: UNMODELED/resource-rate
+    channel: hand
+    channel_note: "found on the host after WindowServer exited (launchd exit reason namespace 30, no crash report) at 2026-12-09 01:45 local, 41 h into a boot. WindowServer had registered 134 osascript apps in the last minute; the forced logout killed iTerm and every agent session (issue #39)"
+    area: "watcher::probe, iterm::inspect_tty, schedule tick (5 s), hooks::ps_table in the hook relay"
+    impact: "constant GUI-process churn against WindowServer, the suspected cause of the 12-09 logout; load on every agent tool call"
+    fixed_by: "one osascript snapshot (all panes + screens) and one ps + one lsof per poll; poll 60 s (floor 30 s, low_entropy_polls 5); schedule tick 30 s; docker check floor 60 s; src/throttle.rs spaces every daemon spawn (osascript, ps, lsof, pgrep, gh, git, docker) at least 1 s apart; hook relay reads its ancestors in-process on macOS (proc_pidinfo + KERN_PROCARGS2), no ps"
+    pinned_by:
+      - "throttle::tests::slots_are_spaced_by_the_gap, a_burst_of_n_spawns_takes_at_least_n_minus_one_gaps"
+      - "iterm::tests::parses_a_one_shot_snapshot, chooses_the_foreground_process_per_tty_from_one_ps, parses_batched_lsof_cwds"
+      - "hooks::tests::in_process_lookup_matches_ps_for_the_ancestor_chain, parses_procargs2"
+      - "tests/hook_relay.rs (the relay stays fast: the throttle is daemon-only)"
+    could_not_have_caught: "no test measures spawn rate over hours; the WindowServer failure needs a real GUI session. Causation is circumstantial"
+    skill_change: none
+
 reach:
   - invariant: Rundown.UserPanePreserved
     enforced_on:

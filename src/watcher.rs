@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::config::Config;
 use crate::hooks::{self, AgentEvent};
-use crate::iterm::Iterm;
+use crate::iterm::{Iterm, Session};
 use crate::project::{GitInfo, Projects};
 use crate::session::{pane_key, SessionState, Sessions};
 use crate::snapshot::{detect_provider, Classifier, PaneHistory, PaneState};
@@ -401,21 +401,23 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 
     /// Ask iTerm and the OS about every pane without holding the registry: hooks and readers
     /// wait on that lock, and these calls are slow when iTerm or macOS is (issue #20).
+    /// One snapshot (every pane and its screen) plus one process pass for all panes: a
+    /// constant three subprocesses per poll, whatever the number of panes (issue #39).
     async fn probe(&self) -> Result<Vec<Probed>> {
-        let sessions = self.iterm.list_sessions().await?;
-        let mut probed = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            let info = self.iterm.inspect(&session).await;
-            let at = Utc::now();
-            let screen = self.iterm.contents(&session.id).await.unwrap_or_default();
-            probed.push(Probed {
+        // Taken before the read, so a hook that lands during it counts as newer than the screen.
+        let at = Utc::now();
+        let shots = self.iterm.snapshot().await?;
+        let sessions: Vec<Session> = shots.iter().map(|(s, _)| s.clone()).collect();
+        let mut infos = self.iterm.inspect_all(&sessions).await;
+        Ok(shots
+            .into_iter()
+            .map(|(session, screen)| Probed {
+                info: infos.remove(&session.id).unwrap_or_default(),
                 session,
-                info,
                 screen,
                 at,
-            });
-        }
-        Ok(probed)
+            })
+            .collect())
     }
 
     /// Apply a probe to the registry. A hook ingested after a pane was read is newer than its
@@ -901,8 +903,9 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
 
     pub async fn run(self) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(
-            self.cfg.watcher.poll_secs.max(1),
+            self.cfg.watcher.effective_poll_secs(),
         ));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             if !self.iterm.is_running().await {
@@ -919,7 +922,8 @@ impl<I: Iterm + Clone + 'static> Watcher<I> {
         let cfg = self.cfg.docker.clone();
         let mut failures = 0u32;
         let mut tick =
-            tokio::time::interval(std::time::Duration::from_secs(cfg.check_every_secs.max(10)));
+            tokio::time::interval(std::time::Duration::from_secs(cfg.check_every_secs.max(60)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let ok = crate::recovery::docker_ok(cfg.timeout_secs).await;

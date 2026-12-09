@@ -126,7 +126,9 @@ pub async fn run<I: Iterm + Clone + 'static>(cfg: Arc<Config>, watcher: Watcher<
             tracing::error!("{e:#}");
         }
     }
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    // Schedules are minute-grained; a 30 s tick is enough and keeps the loop quiet (issue #39).
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_commit_check = std::time::Instant::now();
     let mut last_tab_check = None;
     loop {

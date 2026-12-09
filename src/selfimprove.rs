@@ -13,6 +13,7 @@ const AUTHOR: [&str; 4] = [
 ];
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    crate::throttle::spawn_slot_blocking();
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

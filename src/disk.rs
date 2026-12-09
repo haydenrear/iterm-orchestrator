@@ -18,6 +18,7 @@ pub struct Item {
 }
 
 async fn run(bin: &str, args: &[&str], secs: u64) -> Option<String> {
+    crate::throttle::spawn_slot().await;
     let out = tokio::time::timeout(
         Duration::from_secs(secs),
         Command::new(bin)
